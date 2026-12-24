@@ -1,0 +1,20 @@
+#!/bin/sh
+# Blood 0.0.19 disables inline assembly in dependencies. Skip pkg/ui's ELF
+# .deplibs directives and supply the same desktop libraries at link time.
+set -eu
+wgpu=$(dirname "$0")/../.blood/wgpu
+case " $* " in
+    *"/linux/"*"_linux.c "*)
+        # The native cache expects package dependencies only, excluding SDK headers.
+        if [ "${2-}" = -MD ]; then
+            mode=$1
+            shift 2
+            set -- "$mode" -MMD "$@"
+        fi
+        exec clang -U__ELF__ -isystem "$wgpu/include" "$@" ;;
+    *" -c "*|*" -S "*|*" -E "*) ;;
+    *" -o "*)
+        exec clang "$@" -lwayland-client -lxkbcommon -lxcb -lxcb-randr \
+            -lharfbuzz -lfontconfig -lfreetype "$wgpu/lib/libwgpu_native.a" -ldl -lm ;;
+esac
+exec clang "$@"

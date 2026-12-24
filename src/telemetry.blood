@@ -1,0 +1,100 @@
+namespace studio
+
+@derive(Copy)
+pub struct Memory { pub used: u64, pub available: u64 }
+
+pub struct Sensors {
+    pub hvx: Option<u64> = .None,
+    pub hmx: Option<u64> = .None,
+    pub cpu: Option<u64> = .None,
+    pub gpu: Option<u64> = .None,
+    pub ddr_mhz: Option<u64> = .None,
+    pub gpu_mhz: Option<u64> = .None,
+    pub ram: Option<Memory> = .None,
+}
+
+/// Each poll replaces the whole reading. An absent field means unavailable.
+pub service TelemetrySource default TelemetrySource.Platform {
+    fn sample() -> Sensors;
+}
+
+pub layer TelemetrySource.Platform: TelemetrySource needs { std.sys.Fs } {
+    fn sample() -> Sensors {
+        if std.os.target() is .Linux { linux_sensors() } else { Sensors {} }
+    }
+}
+
+// Remote servers (including port forwards) must never inherit the client's sensors.
+pub layer TelemetrySource.Unavailable: TelemetrySource {
+    fn sample() -> Sensors { Sensors {} }
+}
+
+// These optional files can vanish or be unreadable while a power domain sleeps.
+// Take a fresh sample each pass so a missing sensor never retains an old value.
+priv fn read_sensor(path: str) -> Option<str> needs { std.sys.Fs } {
+    (try std.sys.Fs.read_text(path)).ok()
+}
+
+priv fn linux_sensors() -> Sensors needs { std.sys.Fs } {
+    let s = Sensors {}
+    let thermal = "/sys/class/thermal"
+    for zone in (std.sys.Fs.list(thermal) ?? []) {
+        if !zone.name.starts_with("thermal_zone") { continue }
+        let path = "$thermal/${zone.name}"
+        let .Some(name) = read_sensor("$path/type") else { continue }
+        if name.starts_with("nsp") || name.starts_with("cpu-") || name.starts_with("gpu") {
+            if read_sensor("$path/temp") is .Some(raw) { record_zone(mut s, name, raw) }
+        }
+    }
+    let clocks = "/sys/class/devfreq"
+    for device in (std.sys.Fs.list(clocks) ?? []) {
+        let name = device.name
+        if name == "ddr" || name.ends_with(".ddr") || name.contains("gpu") {
+            let .Some(hz) = read_sensor("$clocks/$name/cur_freq") else { continue }
+            if name.contains("gpu") { s.gpu_mhz = mhz(hz) } else { s.ddr_mhz = mhz(hz) }
+        }
+    }
+    if read_sensor("/proc/meminfo") is .Some(info) { s.ram = memory(info) }
+    s
+}
+
+priv fn temperature(raw: str) -> Option<u64> {
+    let n = std.num.parse_u64(raw.trim_view()) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    if n > 150000 { .None } else { .Some(n) }
+}
+
+priv fn peak(previous: Option<u64>, n: u64) -> Option<u64> {
+    .Some(std.num.max(previous ?? 0, n))
+}
+
+priv fn record_zone(mut s: Sensors, name: str, raw: str) {
+    let .Some(n) = temperature(raw) else { return }
+    if name.starts_with("nsphvx") { s.hvx = peak(s.hvx, n) }
+    else if name.starts_with("nsphmx") { s.hmx = peak(s.hmx, n) }
+    else if name.starts_with("cpu-") { s.cpu = peak(s.cpu, n) }
+    else if name.starts_with("gpu") { s.gpu = peak(s.gpu, n) }
+}
+
+priv fn mhz(raw: str) -> Option<u64> {
+    let hz = std.num.parse_u64(raw.trim_view()) ?? 0
+    if hz < 1000000 { .None } else { .Some(hz / 1000000) }
+}
+
+priv fn memory(raw: str) -> Option<Memory> {
+    let total: u64 = 0
+    let available: Option<u64> = .None
+    for line in raw.lines_views() {
+        if !line.starts_with("MemTotal:") && !line.starts_with("MemAvailable:") { continue }
+        let parts = line.split_whitespace()
+        if parts.len() != 3 || parts[2] != "kB" { continue }
+        if parts[0] == "MemTotal:" { total = std.num.parse_u64(parts[1]) ?? 0 }
+        if parts[0] == "MemAvailable:" {
+            available = (try std.num.parse_u64(parts[1])).ok()
+        }
+    }
+    let free = available?
+    if total == 0 || free > total { return .None }
+    .Some(Memory { used: total - free, available: free })
+}

@@ -1,0 +1,17 @@
+#!/bin/sh
+# Install only the Linux headers and static library used by pkg/ui.
+set -eu
+arch=$(uname -m)
+case "$arch" in
+    aarch64) digest=015fcdf1dbae82e614a783cc38017e5399ae0927a889fe9b69c9b664bc61b47a ;;
+    x86_64)  digest=95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a ;;
+    *) echo "Unsupported Linux architecture: $arch" >&2; exit 1 ;;
+esac
+cd "$(dirname "$0")/.."
+mkdir -p .blood/tmp
+archive=$(mktemp .blood/tmp/wgpu.XXXXXX)
+trap 'rm -f "$archive"' EXIT
+curl --proto '=https' --proto-redir '=https' -fsSL -o "$archive" \
+    "https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-$arch-release.zip"
+printf '%s  %s\n' "$digest" "$archive" | sha256sum -c -
+unzip -oq "$archive" 'include/webgpu/*.h' lib/libwgpu_native.a -d .blood/wgpu

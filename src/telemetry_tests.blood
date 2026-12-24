@@ -1,0 +1,112 @@
+namespace studio
+
+test "platform telemetry samples the hottest zones, clocks and RAM afresh" {
+    provide { std.sys.MemFs, TelemetrySource.Platform } {
+        for (kind, raw) in [("nsphvx0", "44000"), ("nsphvx1", "51000"), ("nsphmx0", "55000"),
+                ("cpu-1", "60500"), ("gpu0", "48000")] {
+            let zone = "/sys/class/thermal/thermal_zone-$kind"
+            std.sys.Fs.make_dir_all(zone)?
+            std.sys.write_text("$zone/type", "$kind\n")?
+            std.sys.write_text("$zone/temp", "$raw\n")?
+        }
+        for (name, hz) in [("soc.ddr", "3686000000"), ("3d00000.gpu", "310000000")] {
+            let path = "/sys/class/devfreq/$name"
+            std.sys.Fs.make_dir_all(path)?
+            std.sys.write_text("$path/cur_freq", hz)?
+        }
+        std.sys.Fs.make_dir_all("/proc")?
+        std.sys.write_text("/proc/meminfo", "MemTotal: 1000 kB\nMemAvailable: 125 kB\n")?
+        let first = TelemetrySource.sample()
+        if std.os.target() is .Linux {
+            assert first.hvx == .Some(51000) && npu(first) == .Some(55000)
+            assert first.cpu == .Some(60500) && first.gpu == .Some(48000)
+            assert first.ddr_mhz == .Some(3686) && first.gpu_mhz == .Some(310)
+            assert first.ram is .Some(m) && m.used == 875 && m.available == 125
+        } else {
+            assert first.ram.is_none() && npu(first).is_none() && first.cpu.is_none()
+        }
+        std.sys.Fs.remove_tree("/sys/class/thermal")?
+        std.sys.Fs.remove("/sys/class/devfreq/soc.ddr/cur_freq")?
+        std.sys.write_text("/proc/meminfo", "unavailable")?
+        let next = TelemetrySource.sample()
+        assert npu(next).is_none() && next.cpu.is_none() && next.gpu.is_none()
+        assert next.ddr_mhz.is_none() && next.ram.is_none()
+    }
+}
+
+test "unavailable telemetry needs no filesystem and clears the gauges" {
+    provide { TelemetrySource.Unavailable } {
+        let s = Console { sensors: Sensors { hvx: .Some(55000), ddr_mhz: .Some(1000) } }
+        apply_update(mut s, .Sample(TelemetrySource.sample()))
+        assert compact_temp(npu(s.sensors)) == "—" && degrees(s.sensors.cpu) == "—"
+        assert s.sensors.gpu.is_none() && s.sensors.ram.is_none()
+        assert frequency(s.sensors.ddr_mhz) == "—" && s.sensors.gpu_mhz.is_none()
+    }
+}
+
+test "remote servers require opt-in and a bare HTTP origin" {
+    let url = "http://core.test:9001"
+    let local = std.sys.EnvMap.from([("HEXENGINE_URL", url.clone())])?
+    provide { std.sys.Env.Fixed(move local) } {
+        assert server_mode() == .Local && startup_endpoint(server_mode()) == DEFAULT_ENDPOINT
+    }
+    let remote = std.sys.EnvMap.from([("HEXENGINE_REMOTE", "1"), ("HEXENGINE_URL", url.clone())])?
+    provide { std.sys.Env.Fixed(move remote) } {
+        assert server_mode() == .Remote && startup_endpoint(server_mode()) == url
+    }
+    let android = std.sys.EnvMap.from([("ANDROID_ROOT", "/system")])?
+    provide { std.sys.Env.Fixed(move android) } { assert server_mode() == .Remote }
+    assert server_endpoint("https://192.0.2.10:443", .Remote).is_some()
+    for bad in ["ftp://core.test:9001", "http://user@core.test:9001", "http://core.test:0",
+            "http://core.test:65536", "$url/path", "$url?x", "$url#x", "http://:8080"] {
+        assert server_endpoint(bad, .Remote).is_none()
+    }
+}
+
+test "remote polling hides client sensors and model files even on a forwarded port" {
+    provide { std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        std.sys.Fs.make_dir_all("/weights")?
+        std.sys.write_text("/weights/private.gguf", "")?
+        std.sys.Fs.make_dir_all("/proc")?
+        std.sys.write_text("/proc/meminfo", "MemTotal: 1000 kB\nMemAvailable: 125 kB\n")?
+        http.ClientStubCtrl.on_get("/health", 503, "")
+        http.ClientStubCtrl.on_get("/v1/models", 503, "")
+        let polls = std.sync.Channel.new<str>(1)
+        let events = std.sync.Channel.new<Update>(2)
+        defer std.sync.Channel.release(move polls)
+        defer std.sync.Channel.release(move events)
+        assert polls.try_send(DEFAULT_ENDPOINT.clone()).is_ok()
+        std.sync.Channel.close(polls)
+        watch_server(polls, events, .Remote, ["/weights"])
+        let s = Console { mode: .Remote, checking: true }
+        while events.try_recv() is .Ok(event) { apply_update(mut s, move event) }
+        assert !s.checking && !s.connected && s.models.is_empty() && s.sensors.ram.is_none()
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "remote model loads and chat use the new origin without forwarding old turns" {
+    let s = Console { mode: .Remote, turns: [Turn { start_ns: 0, prompt: "private", answer: "history" }] }
+    let url = "http://core.test:9010"
+    let _ = on(mut s, .Endpoint(url.clone()), 1)
+    let _ = on(mut s, .Poll, 2)
+    assert s.endpoint == url && s.turns.len() == 1
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_get("/health", 200, HEALTH_JSON)
+        http.ClientStubCtrl.on_get("/v1/models", 200, CATALOG)
+        http.ClientStubCtrl.on_post("/v1/models/load", 200, "{}")
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, STREAM)
+        discover(mut s, health_check(url)?, list_models(url)? ?? [], true)
+        let .Some(load) = select_model(mut s, "team/alpha") else { assert false; return }
+        apply_update(mut s, .Loaded { id: load.id, result: load_model_remote(load)? })
+        let .Ok(req) = build_request(s, "hello") else { assert false; return }
+        assert !req.body.contains("private") && !req.body.contains("history")
+        let events = std.sync.Channel.new<Update>(4)
+        defer std.sync.Channel.release(move events)
+        let current = std.sync.Atomic.new<u64>(req.id)
+        assert complete(req, events, current)? is .Complete
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 4 && sent[0].url == "$url/health" && sent[1].url == "$url/v1/models"
+        assert sent[2].url == "$url/v1/models/load" && sent[3].url == "$url/v1/chat/completions"
+    }
+}
