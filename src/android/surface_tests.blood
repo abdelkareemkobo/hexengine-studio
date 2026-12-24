@@ -1,0 +1,142 @@
+namespace studio
+
+test "Android snapshot restores only a validated server and rejects retired handles" {
+    let url = "http://192.168.1.42:8080"
+    let id = android_open(url)
+    assert id != 0
+    let out: Vec<u8> = []
+    assert android_snapshot(id, mut out) == url.len()
+    for _ in 0..url.len() { out.push(0) }
+    assert android_snapshot(id, mut out) == url.len()
+    assert std.text.from_utf8(out)? == url
+    assert android_close(id)
+    let next = android_open("http://user@host:80/path")
+    assert next != 0 && next != id && !android_close(id)
+    assert android_snapshot(id, mut out) == 0
+    let n = android_snapshot(next, mut out)
+    assert std.text.from_utf8_slice(out[0..n])? == DEFAULT_ENDPOINT
+    assert android_close(next)
+}
+
+priv fn tablet_step(mut t: Tablet, mut shell: ui.FakeShell, kind: u32, x: i32, y: i32, text: str = "") {
+    let ev = ui.engine.HostEvent { kind, mods: 0, a: x * 16, b: y * 16, t_ns: t.surface.inner.window.now_ns + 200000000 }
+    handle_event(mut t.surface.inner.window, mut t.state, t.io, ev, text)
+    let _ = t.surface.inner.window.step_with(t.state, mut shell, ui.OutlineText {}, draw)
+    let _ = sync_view(mut t.state, mut t.surface.inner.window)
+}
+
+priv fn tap_tablet(mut t: Tablet, mut shell: ui.FakeShell, id: ui.Id) {
+    let .Some(r) = t.surface.inner.window.rect_of(id) else { assert false; return }
+    let x = (r.x + r.w / 2.0).to_i32()
+    let y = (r.y + r.h / 2.0).to_i32()
+    tablet_step(mut t, mut shell, ui.engine.EV_DOWN, x, y)
+    tablet_step(mut t, mut shell, ui.engine.EV_UP, x, y)
+    tablet_step(mut t, mut shell, ui.engine.EV_TICK, 0, 0)
+}
+
+test "Android touch opens the editor and Unicode commits survive IME resize and rotation" {
+    let t = tablet("")
+    defer close_tablet(move t)
+    let shell = ui.FakeShell {}
+    assert t.state.mode == .Remote && t.state.endpoint == DEFAULT_ENDPOINT
+    set_safe_area(mut t, ui.android.Insets { left: 8.0, top: 30.0, right: 12.0, bottom: 24.0 })
+    tablet_step(mut t, mut shell, ui.engine.EV_RESIZE, 1292, 914)
+    tablet_step(mut t, mut shell, ui.engine.EV_TICK, 0, 0)
+    assert tablet_requests(t.surface, t.state) & ui.android.REQ_WANTS_KEYBOARD == 0
+    let chat = ui.key("studio").child("chat")
+    let .Some(r) = t.surface.inner.window.rect_of(chat) else { assert false; return }
+    assert r.y >= 30.0 && r.x >= 8.0 && r.x+r.w <= 1280.0 && r.y+r.h <= 890.0
+    tap_tablet(mut t, mut shell, editor_id())
+    assert tablet_requests(t.surface, t.state) & ui.android.REQ_WANTS_KEYBOARD != 0
+    tablet_step(mut t, mut shell, ui.engine.EV_COMMIT, 0, 0, "Hello مصر")
+    assert draft_text(t.state) == "Hello مصر"
+    set_safe_area(mut t, ui.android.Insets { left: 0.0, top: 30.0, right: 0.0, bottom: 410.0 })
+    tablet_step(mut t, mut shell, ui.engine.EV_RESIZE, 914, 1292)
+    tablet_step(mut t, mut shell, ui.engine.EV_TICK, 0, 0)
+    let .Some(box) = t.surface.inner.window.rect_of(chat.child("composer")) else { assert false; return }
+    assert box.y + box.h <= 882.0 && draft_text(t.state) == "Hello مصر"
+}
+
+test "Android server control switches to LAN and excludes earlier turns" {
+    let t = tablet("")
+    defer close_tablet(move t)
+    let shell = ui.FakeShell {}
+    tablet_step(mut t, mut shell, ui.engine.EV_RESIZE, 1292, 914)
+    tablet_step(mut t, mut shell, ui.engine.EV_TICK, 0, 0)
+    let root = ui.key("studio")
+    tap_tablet(mut t, mut shell, root.child("chat").child("header").child("telemetry"))
+    assert t.state.show_inspector
+    let drawer = root.child("drawer").child("details")
+    let url = "http://192.168.0.33:8080"
+    t.state.turns.push(Turn { start_ns: 0, prompt: "previous", answer: "private" })
+    tap_tablet(mut t, mut shell, drawer.child("origins").child("clear"))
+    tablet_step(mut t, mut shell, ui.engine.EV_TICK, 0, 0)
+    let field = drawer.child("address").child("endpoint")
+    let .Some(box) = t.surface.inner.window.rect_of(field) else { assert false; return }
+    assert box.h >= 48.0 && box.y + box.h < 400.0
+    tap_tablet(mut t, mut shell, field)
+    tablet_step(mut t, mut shell, ui.engine.EV_COMMIT, 0, 0, url)
+    assert t.state.endpoint_draft == url && t.state.endpoint == DEFAULT_ENDPOINT
+    tap_tablet(mut t, mut shell, drawer.child("server").child("poll"))
+    assert t.state.endpoint == url && t.state.history_start == 1
+    discover(mut t.state, parse_health(HEALTH_JSON), parse_models(CATALOG), true)
+    let .Ok(req) = build_request(t.state, "next") else { assert false; return }
+    assert req.endpoint == url && !req.body.contains("previous") && !req.body.contains("private")
+}
+
+test "Android prompt text and caret use the same row inside a tall tap target" {
+    let t = tablet("")
+    defer close_tablet(move t)
+    let shell = ui.FakeShell {}
+    tablet_step(mut t, mut shell, ui.engine.EV_RESIZE, 914, 1292)
+    tablet_step(mut t, mut shell, ui.engine.EV_TICK, 0, 0)
+    tap_tablet(mut t, mut shell, editor_id())
+    tablet_step(mut t, mut shell, ui.engine.EV_COMMIT, 0, 0, "hi")
+    tablet_step(mut t, mut shell, ui.engine.EV_TICK, 0, 0)
+    let page = draft_id().child("page")
+    let .Some(line) = t.surface.inner.window.rect_of(page.child("bidi").child("line-0")) else { assert false; return }
+    let .Some(bar) = t.surface.inner.window.rect_of(page.child("selection").index(0).child("span")) else { assert false; return }
+    assert line.y == bar.y && line.h == bar.h && bar.x > line.x
+    assert draft_text(t.state) == "hi"
+}
+
+test "Android copies UTF-8 once and releases the worker reference on shutdown" {
+    let id = android_open("")
+    assert id != 0
+    let ticket = android_take_worker(id)
+    assert ticket != 0 && android_take_worker(id) == 0
+    let value = "Copy مصر"
+    let _ = std.hot.try_with_box_mut<Tablet, ()>(id, { t =>
+        t.state.clipboard = .Some(.Write { key: "0/0", text: value.clone() })
+    })
+    let out: Vec<u8> = []
+    assert android_status(id) == 4 && android_copy(id, mut out) == value.len()
+    for _ in 0..value.len() { out.push(0) }
+    assert android_copy(id, mut out) == value.len() && std.text.from_utf8(out)? == value
+    assert android_status(id) == 0 && android_copy(id, mut out) == 0
+    assert android_close(id)
+    let .Some(shared) = std.hot.try_box_into_inner<Shared<Transport>>(ticket) else { assert false; return }
+    defer release_io(move shared)
+    assert (shared.with { io => io.work.is_closed() && io.polls.is_closed() && io.events.is_closed() })
+}
+
+test "Android polling uses the server catalog and no local sensors" {
+    provide { std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()), TelemetrySource.Unavailable } {
+        http.ClientStubCtrl.on_get("/health", 200, HEALTH_JSON)
+        http.ClientStubCtrl.on_get("/v1/models", 200, CATALOG)
+        let t = tablet("")
+        defer close_tablet(move t)
+        let shell = ui.FakeShell {}
+        tablet_step(mut t, mut shell, ui.engine.EV_RESIZE, 914, 1292)
+        t.io.with { io =>
+            io.polls.close()
+            monitor(io.polls, io.events, [])
+        }
+        tablet_step(mut t, mut shell, ui.engine.EV_TICK, 0, 0)
+        assert t.state.has_catalog && t.state.health.is_some() && t.state.sensors.ram.is_none()
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 2
+        assert requests[0].url == "$DEFAULT_ENDPOINT/health"
+        assert requests[1].url == "$DEFAULT_ENDPOINT/v1/models"
+    }
+}

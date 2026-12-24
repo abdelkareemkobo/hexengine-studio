@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Blood 0.0.19 has no Android manifest link section. At the cdylib link
+# include the NDK host and expose the Activity and JNI entry points as well.
+set -eu
+args=()
+for arg in "$@"; do
+    case "$arg" in
+        --version-script=*)
+            sed '/global:/a\    ANativeActivity_onCreate; studio_create; Java_org_hexengine_studio_StudioActivity_*;' \
+                "${arg#*=}" > "$STUDIO_OUT/exports.map"
+            args+=("--version-script=$STUDIO_OUT/exports.map")
+            ;;
+        *) args+=("$arg") ;;
+    esac
+done
+case " $* " in
+    *" -shared "*) args+=("$STUDIO_OUT"/o/*.o -landroid -llog -ldl -lm) ;;
+esac
+exec "$STUDIO_CC" "${args[@]}"

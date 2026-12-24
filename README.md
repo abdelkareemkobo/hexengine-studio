@@ -33,6 +33,7 @@ export XDG_CACHE_HOME="$PWD/.blood/cache" TMPDIR="$PWD/.blood/tmp"
 mkdir -p "$XDG_CACHE_HOME" "$TMPDIR"
 blood pkg fetch
 blood check
+blood lint
 blood lint --dead --entry studio.main src/*.blood
 blood test
 blood build --release --opt 3 --lto thin -o hexengine_studio
@@ -40,6 +41,23 @@ blood build --release --opt 3 --lto thin -o hexengine_studio
 ```
 
 The Clang wrapper links the desktop libraries explicitly because Blood disables the inline assembly used by `pkg/ui` for Linux library discovery. It leaves the locked dependencies unchanged.
+
+## Build and run on Android
+
+Studio uses the native `ui.android` Vulkan host on ARM64 tablets running Android 11 or later. Use Blood **0.0.19**, JDK 17 or later, zip, Android SDK platform 36, Build Tools 35.0.0, Platform Tools and NDK r28c. Set `ANDROID_HOME` to the SDK and `ANDROID_NDK_HOME` to the NDK. Put `blood` and `adb` on your path.
+
+```sh
+android/build
+adb -s "$SERIAL" reverse tcp:8080 tcp:8080
+adb -s "$SERIAL" install -r .blood/android/hexengine-studio-debug.apk
+adb -s "$SERIAL" shell am start -n org.hexengine.studio/.StudioActivity
+```
+
+Set `SERIAL` to the tablet's serial from `adb devices` before running the device commands. Start Core on the host separately. The default `http://127.0.0.1:8080` reaches Core through the USB reverse tunnel. Reapply the tunnel after reconnecting USB.
+
+For a trusted LAN, tap **Server → Clear URL**, enter an origin such as `http://192.168.1.42:8080` and tap **Connect**. **Use loopback** fills the default address. Tap **Connect** to apply it. Changing the server excludes earlier turns from future requests. Only the applied server address is saved in Android's activity state.
+
+The build script compiles the locked Blood host, checks its C interface, packages the shared library and signs a debug APK with a local key under `.blood/android/`. On Linux ARM64, set `STUDIO_CC` to a native Clang wrapper configured with the Android arm64 API 30 sysroot and compiler runtime. Set `AAPT2` and `ZIPALIGN` to runnable tools or QEMU wrappers. `ANDROID_JAR` and `BUILD_TOOLS` override the SDK paths.
 
 ## Platform support
 
@@ -49,4 +67,4 @@ The shared `pkg/ui` views use `ui.app.Runner` on desktop. The polling worker ask
 | --- | --- |
 | Linux ARM64 | Native Wayland launch, Vulkan rendering and live sensors verified on 24 December 2026. |
 | Windows x64 | Blood desktop host with unavailable local sensors. LLVM IR generated. Native linking and execution remain unverified. |
-| Android ARM64 | Blood provides a separate `ui.android` Vulkan host. Studio selects remote mode when `ANDROID_ROOT` is present. LLVM IR generated for the desktop entry only. Android host integration, packaging and device testing remain open. |
+| Android ARM64 | NativeActivity and `ui.android.Surface<Msg>` share the desktop views and HTTP/SSE workers. Always remote, with the server catalog and no local sensors. |

@@ -115,11 +115,11 @@ priv fn model_row(s: Console, mut v: ui.View<Msg>, card: DiskModelCard) {
     })
     let tag = model_tag(card)
     let name = row_name(card.id, tag)
-    v.row(card.id, ui.Box { style, min_h: 40.0, align: .Center, gap: 8.0 }) { mut v =>
+    v.row(card.id, ui.Box { style, min_h: if s.touch { 54.0 } else { 40.0 }, align: .Center, gap: 8.0 }) { mut v =>
         v.on_click(.SelectModel(card.id.clone()))
         v.describe(0, card.id)
         rule(mut v, "marker", true, if active { TINT_INK } else { RAIL }, 2.0)
-        let text = v.style(ui.Style { color: .Some(color(INK)), font: ui.Font.sized(12.0, ui.FACE_MONO) })
+        let text = v.style(ui.Style { color: .Some(color(INK)), font: ui.Font.sized(if s.touch { 13.5 } else { 12.0 }, ui.FACE_MONO) })
         v.text_box("name", name, .Fill, .Hug, text)
         if loading { activity(mut v) }
         else { mono(mut v, "tag", tag, 11.0, if active { SECONDARY } else { MUTED }) }
@@ -133,13 +133,13 @@ priv fn sidebar(s: Console, mut v: ui.View<Msg>, single: bool) {
     v.col("rail", ui.Box { w: width, h: .Fill, style }) { mut v =>
         v.col("brand", ui.Box { gap: 24.0, pad: ui.Insets.xy(16.0, 24.0) }) { mut v =>
             v.row("lockup", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                drop_mark(mut v)
+                if !s.touch { drop_mark(mut v) }
                 label(mut v, "name", "HEXENGINE", 16.0, ui.FACE_BOLD, HEAD)
                 badge(mut v, "stamp", "BLOOD", CRIMSON, WHITE, 10.5)
                 v.space()
-                if single { connection(s, mut v); link(mut v, "back", "×", .ClosePanel) }
+                if single { connection(s, mut v); link(mut v, "back", "×", .ClosePanel, s.touch) }
             }
-            v.button_box("new", "+ new session", .Fill, .Fixed { pt: 40.0 }, v.style(ui.Style {
+            v.button_box("new", "+ new session", .Fill, .Fixed { pt: if s.touch { 48.0 } else { 40.0 } }, v.style(ui.Style {
                 font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Left), pad: ui.Insets.xy(14.0, 8.0), ..button_style(false, 13.0)
             }), .Clear)
         }
@@ -152,7 +152,7 @@ priv fn sidebar(s: Console, mut v: ui.View<Msg>, single: bool) {
         v.scroll("models", ui.Box { h: .Fill, gap: 4.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
             if s.models.is_empty() {
                 label(mut v, "empty", if s.checking { "Discovering models…" } else { "No chat models found" }, 12.0, ui.FACE_REGULAR, MUTED)
-                link(mut v, "refresh", "Refresh", .Refresh)
+                link(mut v, "refresh", "Refresh", .Refresh, s.touch)
             }
             for card in s.models { model_row(s, mut v, card) }
         }
@@ -162,30 +162,55 @@ priv fn sidebar(s: Console, mut v: ui.View<Msg>, single: bool) {
             color: .Some(color(SECONDARY)), hover_color: .Some(color(HEAD)), font: ui.Font.sized(11.5, ui.FACE_MONO),
         })
         let data = s.sensors
-        let text = "NPU ${compact_temp(npu(data))} · CPU ${compact_temp(data.cpu)} · GPU ${compact_temp(data.gpu)}"
+        let text = if s.touch { "Server · ${shorten(s.endpoint, 24)}" }
+            else { "NPU ${compact_temp(npu(data))} · CPU ${compact_temp(data.cpu)} · GPU ${compact_temp(data.gpu)}" }
         v.button_box("soc", text, .Fill, .Fixed { pt: 52.0 }, strip, .Inspector)
     }
 }
 
-priv fn setting(mut v: ui.View<Msg>, key: str, value: str, temp: bool) {
+priv fn setting(mut v: ui.View<Msg>, key: str, value: str, temp: bool, touch: bool) {
     v.row(key, ui.Box { align: .Center }) { mut v =>
         label(mut v, "title", key, 12.5, ui.FACE_REGULAR, SECONDARY)
         v.space()
         v.col("value", ui.Box { w: .Fixed { pt: 76.0 } }) { mut v =>
-            let style = field_style(mut v)
-            v.field("input", key, value, ui.FieldSpec { style },
+            let spec = field_spec(mut v, touch)
+            v.field("input", key, value, spec,
                 { move text => if temp { Msg.Temp(move text) } else { Msg.Limit(move text) } })
             rule(mut v, "edge", false, INPUT_EDGE, 1.0)
         }
     }
 }
 
-priv fn field_style(mut v: ui.View<Msg>) -> ui.StyleId {
-    v.style(ui.Style {
+priv fn field_spec(mut v: ui.View<Msg>, touch: bool) -> ui.FieldSpec {
+    let style = v.style(ui.Style {
         border: .Some(color(FIELD_RULE)), pressed_border: .Some(color(SECONDARY)), hover_border: .Some(color(HOVER_RULE)),
-        caret_ink: .Some(color(INK)), font: ui.Font.sized(12.5, ui.FACE_REGULAR),
-        color: .Some(color(INK)), pad: ui.Insets.xy(10.0, 6.0), ..framed(CARD, 4.0)
+        caret_ink: .Some(color(INK)), font: ui.Font.sized(if touch { 15.0 } else { 12.5 }, ui.FACE_REGULAR),
+        color: .Some(color(INK)), pad: ui.Insets.xy(10.0, if touch { 8.0 } else { 6.0 }), ..framed(CARD, 4.0)
     })
+    ui.FieldSpec { style, h: .Fixed { pt: if touch { 50.0 } else { 34.0 } } }
+}
+
+priv fn server_controls(s: Console, mut v: ui.View<Msg>, single: bool) {
+    v.row("server", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        kicker(mut v, "heading", if s.touch { "SERVER URL" } else if s.mode == .Remote { "REMOTE" } else { "SERVER" })
+        let edited = s.touch && s.endpoint != s.endpoint_draft
+        if edited { label(mut v, "pending", "Not applied", 12.0, ui.FACE_MEDIUM, WARM) }
+        else if !single { connection(s, mut v) }
+        v.space()
+        link(mut v, "poll", if edited { "Connect" } else { "Reconnect" }, .Poll, s.touch)
+    }
+    v.col("address", ui.Box {}) { mut v =>
+        let field = field_spec(mut v, s.touch)
+        v.field("endpoint", "Server URL", s.endpoint_draft, field, { move value => Msg.Endpoint(move value) })
+        v.on_key(.Enter, ui.Mods {}, .Poll)
+        rule(mut v, "edge", false, INPUT_EDGE, 1.0)
+    }
+    if s.touch {
+        v.row("origins", ui.Box { gap: 8.0 }) { mut v =>
+            action(mut v, "reset", "Use loopback", .Endpoint(DEFAULT_ENDPOINT), true)
+            action(mut v, "clear", "Clear URL", .Endpoint(""), true)
+        }
+    }
 }
 
 priv fn inspector(s: Console, mut v: ui.View<Msg>, width: f32, single: bool) {
@@ -198,10 +223,14 @@ priv fn inspector(s: Console, mut v: ui.View<Msg>, width: f32, single: bool) {
             kicker(mut v, "heading", "TELEMETRY")
             if single { connection(s, mut v) }
             v.space()
-            link(mut v, "hide", "Close ×", .Inspector)
+            link(mut v, "hide", "Close ×", .Inspector, s.touch)
         }
         if single && !s.notice.is_empty() { error_banner(s, mut v) }
         v.scroll("details", ui.Box { h: .Fill, gap: 16.0 }) { mut v =>
+            if s.touch {
+                server_controls(s, mut v, single)
+                rule(mut v, "server-rule", false, HAIRLINE, 1.0)
+            }
             let (rate, delay) = if s.turns.is_empty() { ("—", "—") } else {
                 let t = s.turns[s.turns.len()-1]
                 (rate_text(t), latency(t))
@@ -212,40 +241,31 @@ priv fn inspector(s: Console, mut v: ui.View<Msg>, width: f32, single: bool) {
                 v.space()
                 mono(mut v, "ttft", "TTFT $delay", 12.0, SECONDARY)
             }
-            plot(mut v, s.rates, inner)
+            if !s.touch { plot(mut v, s.rates, inner) }
             if s.health is .Some(h) {
                 if h.kv_tokens is .Some(tokens) { kv_row(mut v, "kv", "KV tokens", "$tokens", INK) }
                 kv_row(mut v, "prefix", "Prefix KV", "${h.prefix_hits} hits · ${h.reused_tokens} tok", INK)
             } else { kv_row(mut v, "kv", "KV tokens", "—", MUTED) }
             rule(mut v, "r1", false, HAIRLINE, 1.0)
-            kicker(mut v, "hardware", if s.mode == .Remote { "SENSORS UNAVAILABLE" } else { "SILICON" })
-            thermal_bar(mut v, "NPU", npu(s.sensors), inner)
-            thermal_bar(mut v, "CPU", s.sensors.cpu, inner)
-            thermal_bar(mut v, "GPU", s.sensors.gpu, inner)
-            kv_row(mut v, "units", "HVX / HMX", "${degrees(s.sensors.hvx)} · ${degrees(s.sensors.hmx)}", INK)
-            kv_row(mut v, "clocks", "DDR / GPU", "${frequency(s.sensors.ddr_mhz)} · ${frequency(s.sensors.gpu_mhz)}", INK)
-            if s.sensors.ram is .Some(m) { kv_row(mut v, "ram", "RAM used / free", "${gib(m.used)} / ${gib(m.available)}", INK) }
-            rule(mut v, "r2", false, HAIRLINE, 1.0)
+            if !s.touch {
+                kicker(mut v, "hardware", if s.mode == .Remote { "SENSORS UNAVAILABLE" } else { "SILICON" })
+                thermal_bar(mut v, "NPU", npu(s.sensors), inner)
+                thermal_bar(mut v, "CPU", s.sensors.cpu, inner)
+                thermal_bar(mut v, "GPU", s.sensors.gpu, inner)
+                kv_row(mut v, "units", "HVX / HMX", "${degrees(s.sensors.hvx)} · ${degrees(s.sensors.hmx)}", INK)
+                kv_row(mut v, "clocks", "DDR / GPU", "${frequency(s.sensors.ddr_mhz)} · ${frequency(s.sensors.gpu_mhz)}", INK)
+                if s.sensors.ram is .Some(m) { kv_row(mut v, "ram", "RAM used / free", "${gib(m.used)} / ${gib(m.available)}", INK) }
+                rule(mut v, "r2", false, HAIRLINE, 1.0)
+            }
             kicker(mut v, "sampling", "SAMPLING")
-            setting(mut v, "temperature", s.temp, true)
-            setting(mut v, "max_tokens", s.limit, false)
+            setting(mut v, "temperature", s.temp, true, s.touch)
+            setting(mut v, "max_tokens", s.limit, false, s.touch)
             v.row("options", ui.Box { gap: 8.0 }) { mut v =>
-                toggle(mut v, "stream", if s.stream { "Stream" } else { "Buffered" }, s.stream, .Stream)
-                toggle(mut v, "schema", "JSON object", s.schema, .Schema)
+                toggle(mut v, "stream", if s.stream { "Stream" } else { "Buffered" }, s.stream, .Stream, s.touch)
+                toggle(mut v, "schema", "JSON object", s.schema, .Schema, s.touch)
             }
             rule(mut v, "r3", false, HAIRLINE, 1.0)
-            v.row("server", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-                kicker(mut v, "heading", if s.mode == .Remote { "REMOTE" } else { "SERVER" })
-                if !single { connection(s, mut v) }
-                v.space()
-                link(mut v, "poll", "Reconnect", .Poll)
-            }
-            v.col("address", ui.Box {}) { mut v =>
-                let field = field_style(mut v)
-                v.field("endpoint", "Server URL", s.endpoint_draft, ui.FieldSpec { style: field }, { move value => Msg.Endpoint(move value) })
-                v.on_key(.Enter, ui.Mods {}, .Poll)
-                rule(mut v, "edge", false, INPUT_EDGE, 1.0)
-            }
+            if !s.touch { server_controls(s, mut v, single) }
             for i in 0..s.events.len() { label(mut v, "event-$i", s.events[i], 12.0, ui.FACE_REGULAR, MUTED) }
         }
     }

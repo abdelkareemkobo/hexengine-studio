@@ -1,0 +1,181 @@
+namespace studio
+
+// AndroidApp.h calls the surface only on its creating thread. The worker
+// receives a second, transferable handle to just the queues and epoch.
+priv linear struct Tablet {
+    surface: ui.android.Surface<Msg>,
+    state: Console,
+    io: Shared<Transport>,
+    started: bool = false,
+}
+
+priv fn release_io(move io: Shared<Transport>) {
+    Shared.release_with(move io, release_transport)
+}
+
+priv fn close_tablet(move t: Tablet) {
+    let Tablet { io, .. } = move t
+    io.with(shutdown)
+    release_io(move io)
+}
+
+priv fn tablet(snapshot: [u8]) -> Tablet {
+    // Save only a committed server origin. Never restore prompts or history.
+    let origin = if snapshot.len() <= 2048 { std.text.from_utf8_slice(snapshot) ?? "" } else { "" }
+    let endpoint = server_endpoint(origin, .Remote) ?? DEFAULT_ENDPOINT
+    Tablet {
+        surface: ui.android.Surface.new<Msg>(2048, .Dark),
+        state: Console {
+            endpoint_draft: endpoint.clone(), endpoint, mode: .Remote,
+            touch: true, checking: true, focus_prompt: false,
+        },
+        io: Shared.new(transport()),
+    }
+}
+
+@export("blood_android_open")
+pub fn android_open(snapshot: [u8]) -> u64 {
+    match move std.hot.try_box_new(tablet(snapshot)) {
+        .Ok(id) => id
+        .Err(t) => { close_tablet(move t); 0 }
+    }
+}
+
+@export("blood_android_close")
+pub fn android_close(id: u64) -> bool {
+    let .Some(t) = std.hot.try_box_into_inner<Tablet>(id) else { return false }
+    close_tablet(move t)
+    true
+}
+
+@export("blood_android_snapshot")
+pub fn android_snapshot(id: u64, mut out: [u8]) -> u64 {
+    let .Some(endpoint) = std.hot.try_with_box<Tablet, str>(id, { t => t.state.endpoint.clone() }) else { return 0 }
+    if endpoint.len() <= out.len() { let _ = std.slice.copy_from<u8>(mut out, endpoint) }
+    endpoint.len()
+}
+
+priv fn set_safe_area(mut t: Tablet, insets: ui.android.Insets) {
+    if t.surface.set_insets(insets) {
+        let pad = t.surface.insets
+        t.state.safe = ui.Insets { left: pad.left, top: pad.top, right: pad.right, bottom: pad.bottom }
+        t.surface.inner.window.invalidate()
+    }
+}
+
+@export("studio_insets")
+pub fn android_insets(id: u64, left: f32, top: f32, right: f32, bottom: f32) {
+    let _ = std.hot.try_with_box_mut<Tablet, ()>(id, { t =>
+        set_safe_area(mut t, ui.android.Insets { left, top, right, bottom })
+    })
+}
+
+@export("studio_take_worker")
+pub fn android_take_worker(id: u64) -> u64 {
+    std.hot.try_with_box_mut<Tablet, u64>(id, { t =>
+        if t.started { return 0 }
+        match move std.hot.try_box_new_shared(t.io.share()) {
+            .Ok(ticket) => { t.started = true; ticket }
+            .Err(io) => { release_io(move io); 0 }
+        }
+    }) ?? 0
+}
+
+@export("studio_run_worker")
+pub fn android_run_worker(ticket: u64) {
+    let .Some(shared) = std.hot.try_box_into_inner<Shared<Transport>>(ticket) else { return }
+    defer release_io(move shared)
+    let config = client_config()
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(config), TelemetrySource.Unavailable } {
+        shared.with { io =>
+            scope {
+                let reader = fork { monitor(io.polls, io.events, []) }
+                worker(io.work, io.events, io.current)
+                std.tasks.Task.join_ok(move reader)
+            }
+        }
+    }
+}
+
+// Bits 0 and 1 confirm parsed responses without exposing response data.
+// Bit 2 asks the foreground Activity to collect a pending clipboard write.
+@export("studio_status")
+pub fn android_status(id: u64) -> u32 {
+    std.hot.try_with_box<Tablet, u32>(id, { t =>
+        let health: u32 = if t.state.health.is_some() { 1 } else { 0 }
+        let catalog: u32 = if t.state.has_catalog { 2 } else { 0 }
+        let copy: u32 = if t.state.clipboard.is_some() { 4 } else { 0 }
+        health | catalog | copy
+    }) ?? 0
+}
+
+// The host queries the size first, then passes a Java byte array of that
+// length. A short destination leaves both the selection and the job intact.
+@export("studio_copy")
+pub fn android_copy(id: u64, mut out: [u8]) -> u64 {
+    let .Some(t) = std.hot.try_box_take<Tablet>(id) else { return 0 }
+    defer std.hot.box_put(id, move t)
+    let n = match t.state.clipboard {
+        .Some(.Write { text, .. }) | .Some(.Cut(text)) => text.len()
+        _ => 0
+    }
+    if n > out.len() { return n }
+    let job = std.mem.replace(mut t.state.clipboard, .None)
+    match move job {
+        .Some(.Write { key, text }) => {
+            let _ = std.slice.copy_from<u8>(mut out, text)
+            if !key.is_empty() { copied(mut t.state, move key, t.surface.inner.window.now_ns) }
+        }
+        .Some(.Cut(text)) => {
+            let _ = std.slice.copy_from<u8>(mut out, text)
+            if selected_text(t.state.draft) == text { insert_text(mut t.state.draft, "") }
+        }
+        _ => return 0
+    }
+    t.surface.inner.window.invalidate()
+    n
+}
+
+priv fn route_tablet(mut scene: ui.Scene<Msg>, mut s: Console, io: Transport,
+    ev: ui.engine.HostEvent, text: [u8]) {
+    if pump(mut s, io, ev.t_ns) { scene.invalidate() }
+    ui.android.route_with(mut scene, mut s, ev, draw, { state, move msg, move cmds =>
+        dispatch(mut state, move msg, io, ev.t_ns)
+        move cmds
+    })
+    if ev.kind == ui.engine.EV_COMMIT || ev.kind == ui.engine.EV_PREEDIT {
+        let value = std.text.from_utf8_slice(text) catch { std.Malformed {} => return }
+        if ev.ime_input(move value) is .Some(input) {
+            scene.input_with(mut s, input, draw, { state, move msg, move cmds =>
+                dispatch(mut state, move msg, io, ev.t_ns)
+                move cmds
+            })
+        }
+    }
+}
+
+priv fn tablet_requests(surface: ui.android.Surface<Msg>, s: Console) -> u32 {
+    let scene = surface.inner.window
+    let budget: u32 = if scene.field_route(scene.focused()).is_some() { 65536 } else { 0 }
+    let flags = surface.requests(budget, false)
+    if s.busy || s.switching { flags | ui.android.REQ_WANTS_FRAME } else { flags }
+}
+
+priv fn handle_event(mut scene: ui.Scene<Msg>, mut s: Console, shared: Shared<Transport>, ev: ui.engine.HostEvent, text: [u8]) {
+    shared.with { io => route_tablet(mut scene, mut s, io, ev, text) }
+}
+
+@export("blood_android_event")
+pub fn android_event(id: u64, kind: u32, mods: u32, a: i32, b: i32, now_ns: u64,
+    reduce_motion: bool, text: [u8]) -> u32 {
+    let ev = ui.engine.HostEvent { kind, mods, a, b, t_ns: now_ns }
+    provide { ui.WindowHost } {
+        std.hot.try_with_box_mut<Tablet, u32>(id, { t =>
+            t.surface.inner.window.prefer(if reduce_motion { .Reduced } else { .Full })
+            handle_event(mut t.surface.inner.window, mut t.state, t.io, ev, text)
+            t.surface.frame_with(t.state, id, draw)
+            let _ = sync_view(mut t.state, mut t.surface.inner.window)
+            tablet_requests(t.surface, t.state)
+        }) ?? 0
+    }
+}

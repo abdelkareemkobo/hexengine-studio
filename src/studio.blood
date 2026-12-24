@@ -77,6 +77,7 @@ priv fn poll_now(mut s: Console) {
         s.selected_model = ""
         s.connected = false
         s.no_chat = false
+        s.has_catalog = false
         s.health = .None
         s.models.clear()
         s.events.clear()
@@ -144,6 +145,7 @@ priv fn on(mut s: Console, move msg: Msg, now: u64) -> Option<Work> {
             s.copied = ""
             if s.window_width < 700.0 { s.show_inspector = false }
             set_draft(mut s, "")
+            if s.touch { s.focus_prompt = false }
             s.notice = ""
             s.schema = false
             s.compact_rail = false
@@ -196,7 +198,7 @@ priv fn follow_history(mut s: Console, mut scene: ui.Scene<Msg>) -> bool {
 }
 
 priv fn sync_view(mut s: Console, mut scene: ui.Scene<Msg>) -> bool {
-    s.window_width = scene.vp().w
+    s.window_width = scene.vp().w - s.safe.left - s.safe.right
     sync_editor(mut s, mut scene)
     let was_following = s.follow
     let moving = follow_history(mut s, mut scene)
@@ -204,8 +206,65 @@ priv fn sync_view(mut s: Console, mut scene: ui.Scene<Msg>) -> bool {
     moving
 }
 
-priv fn desktop(work: std.sync.Channel<Work>, polls: std.sync.Channel<str>,
-    events: std.sync.Channel<Update>, current: std.sync.Atomic<u64>, mode: ServerMode) -> u8
+// Each surface owns its queues. Closing them wakes both workers, including
+// a writer waiting for space in a full stream of deltas.
+priv struct Transport {
+    work: std.sync.Channel<Work>,
+    polls: std.sync.Channel<str>,
+    events: std.sync.Channel<Update>,
+    current: Atomic<u64>,
+}
+
+priv fn transport() -> Transport {
+    Transport {
+        work: std.sync.Channel.new<Work>(0),
+        polls: std.sync.Channel.new<str>(1),
+        events: std.sync.Channel.new<Update>(128),
+        current: Atomic.new<u64>(0),
+    }
+}
+
+priv fn shutdown(io: Transport) {
+    io.current.store(std.u64.MAX, .Release)
+    io.work.close()
+    io.polls.close()
+    io.events.close()
+}
+
+priv fn release_transport(move io: Transport) {
+    let Transport { work, polls, events, .. } = move io
+    std.sync.Channel.release(move work)
+    std.sync.Channel.release(move polls)
+    std.sync.Channel.release(move events)
+}
+
+priv fn pump(mut s: Console, io: Transport, now: u64) -> bool {
+    let changed = expire_copy(mut s, now)
+    if !s.polling && (s.last_poll == 0 || now.saturating_sub(s.last_poll) >= 1000000000) {
+        if io.polls.try_send(s.endpoint.clone()).is_ok() {
+            s.last_poll = now
+            s.polling = true
+        }
+    }
+    while io.events.try_recv() is .Ok(event) {
+        apply_update(mut s, move event)
+        changed = true
+    }
+    changed
+}
+
+priv fn dispatch(mut s: Console, move msg: Msg, io: Transport, now: u64) {
+    let job = on(mut s, move msg, now)
+    io.current.store(s.epoch, .Release)
+    if move job is .Some(next) {
+        if io.work.try_send(move next).is_err() {
+            if s.switching { apply_update(mut s, .Loaded { id: s.epoch, result: .Err("Model queue closed.") }) }
+            else { apply_reply(mut s, .Failed("Request queue closed.")) }
+        }
+    }
+}
+
+priv fn desktop(io: Transport, mode: ServerMode) -> u8
     needs { ui.WindowHost, std.sys.Clock, std.sys.Env } {
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
@@ -215,17 +274,7 @@ priv fn desktop(work: std.sync.Channel<Work>, polls: std.sync.Channel<str>,
     let moving = false
     loop {
         let now = std.sys.Clock.now()
-        if expire_copy(mut s, now) { r.invalidate_all() }
-        if !s.polling && (s.last_poll == 0 || now.saturating_sub(s.last_poll) >= 1000000000) {
-            if polls.try_send(s.endpoint.clone()).is_ok() {
-                s.last_poll = now
-                s.polling = true
-            }
-        }
-        while events.try_recv() is .Ok(event) {
-            apply_update(mut s, move event)
-            r.invalidate_all()
-        }
+        if pump(mut s, io, now) { r.invalidate_all() }
         r.set_idle_wait_ms(if moving || s.busy || s.switching { 16 } else { 100 })
         let running = r.next(mut s,
             { _state, mut sh =>
@@ -235,14 +284,7 @@ priv fn desktop(work: std.sync.Channel<Work>, polls: std.sync.Channel<str>,
             },
             { _window, state, mut v => draw(state, mut v) },
             { mut state, move msg, mut _cmds =>
-                let job = on(mut state, move msg, std.sys.Clock.now())
-                current.store(state.epoch, .Release)
-                if move job is .Some(next) {
-                    if work.try_send(move next).is_err() {
-                        if state.switching { apply_update(mut state, .Loaded { id: state.epoch, result: .Err("Model queue closed.") }) }
-                        else { apply_reply(mut state, .Failed("Request queue closed.")) }
-                    }
-                }
+                dispatch(mut state, move msg, io, std.sys.Clock.now())
             })
         if r.open_error_count() > 0 { return 2 }
         if !running { break }
@@ -258,29 +300,25 @@ priv fn desktop(work: std.sync.Channel<Work>, polls: std.sync.Channel<str>,
     0
 }
 
-pub fn main() -> u8 {
-    let config = http.ClientReactorConfig {
+priv fn client_config() -> http.ClientReactorConfig {
+    http.ClientReactorConfig {
         allow_http: true, allow_private_ips: true, max_idle_per_host: 0,
         max_stream_body_bytes: .Some(1048576),
     }
+}
+
+pub fn main() -> u8 {
+    let config = client_config()
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(config), ui.WindowHost } {
-        let work = std.sync.Channel.new<Work>(0)
-        let polls = std.sync.Channel.new<str>(1)
-        let events = std.sync.Channel.new<Update>(128)
-        let current = std.sync.Atomic.new<u64>(0)
-        defer std.sync.Channel.release(move work)
-        defer std.sync.Channel.release(move polls)
-        defer std.sync.Channel.release(move events)
+        let io = transport()
+        defer release_transport(move io)
         let mode = server_mode()
         let dirs = if mode == .Local { model_dirs() } else { [] }
         scope {
-            let reader = fork { watch_server(polls, events, mode, dirs) }
-            let writer = fork { worker(work, events, current) }
-            let code = desktop(work, polls, events, current, mode)
-            current.store(std.u64.MAX, .Release)
-            std.sync.Channel.close(work)
-            std.sync.Channel.close(polls)
-            std.sync.Channel.close(events)
+            let reader = fork { watch_server(io.polls, io.events, mode, dirs) }
+            let writer = fork { worker(io.work, io.events, io.current) }
+            let code = desktop(io, mode)
+            shutdown(io)
             std.tasks.Task.join_ok(move reader)
             std.tasks.Task.join_ok(move writer)
             code

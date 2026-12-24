@@ -289,10 +289,13 @@ priv enum Retry { Send, FailedTurn, Load(str), Poll }
 
 priv struct Console {
     mode: ServerMode = .Local,
+    touch: bool = false,
+    safe: ui.Insets = ui.Insets.zero(),
     history_start: u64 = 0,
     endpoint: str = DEFAULT_ENDPOINT,
     endpoint_draft: str = DEFAULT_ENDPOINT,
     no_chat: bool = false,
+    has_catalog: bool = false,
     health: Option<Health> = .None,
     models: Vec<DiskModelCard> = [],
     connected: bool = false,
@@ -372,6 +375,7 @@ priv fn catalog_id(models: Vec<DiskModelCard>, hint: str) -> str {
 
 priv fn discover(mut s: Console, move health: Option<Health>, move models: Vec<DiskModelCard>, has_catalog: bool) {
     s.connected = has_catalog || health.is_some()
+    s.has_catalog = has_catalog
     s.models.clear()
     for card in move models {
         if chat_model(card) { s.models.push(move card) }

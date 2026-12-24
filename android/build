@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Build and sign one arm64-v8a debug APK. No Gradle, emulator or daemon.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export XDG_CACHE_HOME="$PWD/.blood/cache" TMPDIR="$PWD/.blood/tmp"
+export STUDIO_OUT="$PWD/.blood/android"
+out=$STUDIO_OUT
+mkdir -p "$TMPDIR" "$XDG_CACHE_HOME" "$out"/{o,classes,ui/mac,ui/android/host,lib/arm64-v8a}
+if [[ -n ${JAVA_HOME:-} ]]; then export PATH="$JAVA_HOME/bin:$PATH"; fi
+tools=${BUILD_TOOLS:-"${ANDROID_HOME:?Set ANDROID_HOME}/build-tools/35.0.0"}
+jar=${ANDROID_JAR:-"$ANDROID_HOME/platforms/android-36/android.jar"}
+export STUDIO_CC=${STUDIO_CC:-"${ANDROID_NDK_HOME:?Set ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"}
+export BLOOD_CC="$PWD/android/clang"
+blood pkg fetch
+
+# Registry packages are separate trees. Recreate the upstream relative
+# includes in build output, without editing anything under .blood/pkgs.
+pkg() {
+    local hash
+    hash=$(awk -F'"' -v name="$1" '$1 ~ /name: / {hit = ($2 == name)}
+        hit && $1 ~ /hash: / {sub(/^blake3:/,"",$2); print $2; exit}' package.lock)
+    [[ $hash =~ ^[0-9a-f]{64}$ ]] || exit 1
+    printf '%s/.blood/pkgs/%s' "$PWD" "$hash"
+}
+ui=$(pkg ui)
+mobile=$(pkg ui.android)
+install -m644 "$ui"/ui_{host_abi,host_abi_gen,clips}.h "$out/ui/"
+install -m644 "$ui/mac/ui_types.h" "$out/ui/mac/"
+install -m644 "$mobile/AndroidApp.h" "$out/ui/android/"
+install -m644 "$mobile"/host/{*.h,native_activity.c} "$out/ui/android/host/"
+for name in bridge vulkan_android vulkan_text_android text_android text_atlas_android bootstrap_android; do
+    src="$mobile/host/$name.c"
+    if [[ $name == bridge ]]; then src=android/bridge.c; fi
+    "$STUDIO_CC" --target=aarch64-linux-android30 -std=c23 -Wall -Wextra -Werror -O2 \
+        -fPIC -fvisibility=hidden -I"$out/ui" -I"$out/ui/android/host" -c "$src" -o "$out/o/$name.o"
+done
+blood build studio --target aarch64-linux-android30 --release --opt 2 --emit cdylib \
+    --emit-header "$out/studio.h" -o "$out/lib/arm64-v8a/libstudio.so"
+# Check both AndroidApp.h and the extra JNI declarations against Blood's ABI.
+"$STUDIO_CC" --target=aarch64-linux-android30 -std=c23 -fsyntax-only \
+    -I"$out/ui" -include "$out/studio.h" android/bridge.c
+
+javac --release 11 -classpath "$jar" -d "$out/classes" android/StudioActivity.java
+java -cp "$tools/lib/d8.jar" com.android.tools.r8.D8 --min-api 30 --lib "$jar" \
+    --output "$out" "$out"/classes/org/hexengine/studio/*.class
+"${AAPT2:-$tools/aapt2}" link -I "$jar" --manifest android/AndroidManifest.xml -o "$out/package.apk"
+(cd "$out" && zip -q -0 package.apk classes.dex lib/arm64-v8a/libstudio.so)
+"${ZIPALIGN:-$tools/zipalign}" -f -P 16 4 "$out/package.apk" "$out/aligned.apk"
+key="$out/debug.keystore"
+if [[ ! -f $key ]]; then
+    keytool -genkeypair -keystore "$key" -storepass android -keypass android -alias androiddebugkey \
+        -dname "CN=Android Debug,O=Android,C=US" -keyalg RSA -keysize 2048 -validity 10000
+fi
+apk="$out/hexengine-studio-debug.apk"
+signer=(java --enable-native-access=ALL-UNNAMED -jar "$tools/lib/apksigner.jar")
+"${signer[@]}" sign --ks "$key" --ks-pass pass:android --out "$apk" "$out/aligned.apk"
+"${signer[@]}" verify --verbose "$apk"
+"${ZIPALIGN:-$tools/zipalign}" -c -P 16 4 "$apk"
+echo "$apk"

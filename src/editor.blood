@@ -208,11 +208,11 @@ priv fn editor(s: Console, mut v: ui.View<Msg>, width: f32) {
     let target = input_target(mut v, text, rows, cursor, width, pitch, font)
     let anchor_row = row_at(rows, sel.anchor)
     let anchor_x = v.measure_text(text[rows[anchor_row].start..sel.anchor], font)
-    let h = std.num.max(46.0, rows.len().to_f32() * pitch + 6.0)
-    let visible = std.num.min(h, if v.height() < 580.0 { 54.0 } else { 114.0 })
+    let h = std.num.max(if s.touch { 50.0 } else { 46.0 }, rows.len().to_f32() * pitch + 6.0)
+    let visible = std.num.min(h, if v.height() - s.safe.top - s.safe.bottom < 580.0 { 54.0 } else { 114.0 })
     let style = v.style(ui.Style {
         bg: .Some(color(PANEL)), hover_bg: .Some(color(PANEL)), pressed_bg: .Some(color(PANEL)),
-        color: .Some(if mixed { ui.Color.clear() } else { color(if text.is_empty() { SECONDARY } else { INK }) }),
+        color: .Some(if mixed || s.touch { ui.Color.clear() } else { color(if text.is_empty() { SECONDARY } else { INK }) }),
         font, pad: ui.Insets.all(0.0),
     })
     let .Some(doc) = ui.SharedDocument.new(ui.key("draft-doc"), text.clone(), ui.doc.HistoryLimit {}, 1) else { return }
@@ -220,22 +220,37 @@ priv fn editor(s: Console, mut v: ui.View<Msg>, width: f32) {
     let _ = doc.position(owner, 0, ui.doc.Selection { anchor: sel.anchor, caret: sel.caret }, 0.0)
     v.scroll("draft", ui.Box { h: .Fixed { pt: visible } }) { mut v =>
         v.stack("page", ui.Box { h: .Fixed { pt: h } }) { mut v =>
-            v.editor_in_styled("prompt", "Ask HexEngine…", .Fill, .Fixed { pt: h }, style, doc, owner)
+            let hint = "Ask HexEngine…"
+            v.editor_in_styled("prompt", if s.touch { "" } else { hint }, .Fill, .Fixed { pt: h }, style, doc, owner)
             v.on_key(.Enter, ui.Mods {}, .Send)
             v.on_key(.Enter, ui.Mods { shift: true }, .Insert("\n"))
             v.on_input { move e => prompt_input(move e, s.draft, text, rows[i], target) }
-            // The host shapes a whole multiline paragraph in one direction.
-            // Paint mixed scripts as individual runs over the native input.
-            if mixed {
+            // Android centers native text in the full touch target. Paint it
+            // on the same rows as the caret and the mixed-script runs.
+            if mixed || s.touch {
                 v.col("bidi", ui.Box {}) { mut v =>
                     for j in 0..rows.len() {
                         let row = rows[j]
-                        directional_row(mut v, "line-$j", text[row.start..row.end], row.right,
-                            15.0, INK, ui.FACE_REGULAR, .Fixed { pt: pitch })
+                        let line = if text.is_empty() { hint } else { text[row.start..row.end] }
+                        directional_row(mut v, "line-$j", line, row.right,
+                            15.0, if text.is_empty() { SECONDARY } else { INK }, ui.FACE_REGULAR, .Fixed { pt: pitch })
                     }
                 }
             }
-            if s.draft.focused {
+            if s.touch && s.draft.focused {
+                // Android's Vulkan host paints quads and text, but skips canvas strokes.
+                let ink = v.style(ui.Style { bg: .Some(if sel.empty() { color(INK) } else { ui.Color.from_rgb(SECONDARY, 0.32) }) })
+                for j in std.num.min(i, anchor_row)..=std.num.max(i, anchor_row) {
+                    let a = if j == anchor_row { anchor_x } else if sel.anchor < sel.caret { 0.0 } else { widths[j] }
+                    let b = if j == i { advance } else if sel.anchor < sel.caret { widths[j] } else { 0.0 }
+                    let x = if rows[j].right { width-std.num.max(a, b) } else { std.num.min(a, b) }
+                    let length = if sel.empty() { 1.5 } else { std.num.max(a,b)-std.num.min(a,b) }
+                    let pad = ui.Insets { left: std.num.max(0.0, x), top: j.to_f32()*pitch, right: 0.0, bottom: 0.0 }
+                    v.row_at("selection", j, ui.Box { pad }) { mut v =>
+                        v.rect("span", ui.Box { w: .Fixed { pt: length }, h: .Fixed { pt: pitch }, style: ink })
+                    }
+                }
+            } else if s.draft.focused {
                 v.canvas("selection", ui.Size { w: width, h }) { mut ctx, _time =>
                     if sel.empty() {
                         let y = i.to_f32() * pitch
