@@ -59,6 +59,46 @@ priv fn flush_clipboard(mut s: Console, sh: ui.Window, now: u64) needs { ui.Wind
     }
 }
 
+priv fn change_server(mut s: Console, endpoint: str, instance: Option<ServerInstance>) {
+    stop(mut s)
+    s.epoch += 1
+    // Preserve an unfinished edit while the polling worker follows state.json.
+    if s.endpoint_draft == s.endpoint { s.endpoint_draft = endpoint.clone() }
+    s.endpoint = endpoint.clone()
+    s.instance = instance
+    // Keep previous turns visible without forwarding them to a different server.
+    s.history_start = s.turns.len()
+    s.switching = false
+    s.active_model_id = ""
+    s.manual_model = false
+    s.load_on_send = false
+    s.selected_model = ""
+    s.connected = false
+    s.no_chat = false
+    s.has_catalog = false
+    s.health = .None
+    s.models.clear()
+    s.events.clear()
+    s.polling = false
+    s.retry = .Poll
+    s.notice = ""
+}
+
+priv fn accept_server(mut s: Console, server: Server) -> bool {
+    // Ignore late discovery results after a manual switch.
+    if s.state_file.is_empty() { return server.instance.is_none() && server.endpoint == s.endpoint }
+    if server.endpoint != s.endpoint || server.instance != s.instance {
+        if s.busy || s.switching {
+            // Finish the current request, but the port may already have a new owner.
+            s.history_start = s.turns.len()
+            s.polling = false
+            return false
+        }
+        change_server(mut s, server.endpoint, server.instance)
+    }
+    true
+}
+
 priv fn poll_now(mut s: Console) {
     let .Some(endpoint) = server_endpoint(s.endpoint_draft, s.mode) else {
         s.retry = .Poll
@@ -66,22 +106,8 @@ priv fn poll_now(mut s: Console) {
         return
     }
     if endpoint != s.endpoint {
-        stop(mut s)
-        s.epoch += 1
-        s.endpoint = endpoint.clone()
-        // Keep previous turns visible without forwarding them to a different server.
-        s.history_start = s.turns.len()
-        s.switching = false
-        s.active_model_id = ""
-        s.load_on_send = false
-        s.selected_model = ""
-        s.connected = false
-        s.no_chat = false
-        s.has_catalog = false
-        s.health = .None
-        s.models.clear()
-        s.events.clear()
-        s.polling = false
+        s.state_file = ""
+        change_server(mut s, endpoint, .None)
     }
     s.endpoint_draft = move endpoint
     s.retry = .Poll
@@ -210,7 +236,7 @@ priv fn sync_view(mut s: Console, mut scene: ui.Scene<Msg>) -> bool {
 // a writer waiting for space in a full stream of deltas.
 priv struct Transport {
     work: std.sync.Channel<Work>,
-    polls: std.sync.Channel<str>,
+    polls: std.sync.Channel<PollTarget>,
     events: std.sync.Channel<Update>,
     current: Atomic<u64>,
 }
@@ -218,7 +244,7 @@ priv struct Transport {
 priv fn transport() -> Transport {
     Transport {
         work: std.sync.Channel.new<Work>(0),
-        polls: std.sync.Channel.new<str>(1),
+        polls: std.sync.Channel.new<PollTarget>(1),
         events: std.sync.Channel.new<Update>(128),
         current: Atomic.new<u64>(0),
     }
@@ -241,7 +267,7 @@ priv fn release_transport(move io: Transport) {
 priv fn pump(mut s: Console, io: Transport, now: u64) -> bool {
     let changed = expire_copy(mut s, now)
     if !s.polling && (s.last_poll == 0 || now.saturating_sub(s.last_poll) >= 1000000000) {
-        if io.polls.try_send(s.endpoint.clone()).is_ok() {
+        if io.polls.try_send(poll_target(s)).is_ok() {
             s.last_poll = now
             s.polling = true
         }
@@ -269,8 +295,7 @@ priv fn desktop(io: Transport, mode: ServerMode) -> u8
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
     r.font(ui.FACE_USER, ARABIC_FONT)
-    let endpoint = startup_endpoint(mode)
-    let s = Console { mode, endpoint_draft: endpoint.clone(), endpoint, checking: true }
+    let s = startup_console(mode)
     let moving = false
     loop {
         let now = std.sys.Clock.now()

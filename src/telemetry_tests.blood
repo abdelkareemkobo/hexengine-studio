@@ -48,11 +48,11 @@ test "remote servers require opt-in and a bare HTTP origin" {
     let url = "http://core.test:9001"
     let local = std.sys.EnvMap.from([("HEXENGINE_URL", url.clone())])?
     provide { std.sys.Env.Fixed(move local) } {
-        assert server_mode() == .Local && startup_endpoint(server_mode()) == DEFAULT_ENDPOINT
+        assert server_mode() == .Local && startup_console(server_mode()).endpoint == DEFAULT_ENDPOINT
     }
     let remote = std.sys.EnvMap.from([("HEXENGINE_REMOTE", "1"), ("HEXENGINE_URL", url.clone())])?
     provide { std.sys.Env.Fixed(move remote) } {
-        assert server_mode() == .Remote && startup_endpoint(server_mode()) == url
+        assert server_mode() == .Remote && startup_console(server_mode()).endpoint == url
     }
     let android = std.sys.EnvMap.from([("ANDROID_ROOT", "/system")])?
     provide { std.sys.Env.Fixed(move android) } { assert server_mode() == .Remote }
@@ -71,11 +71,11 @@ test "remote polling hides client sensors and model files even on a forwarded po
         std.sys.write_text("/proc/meminfo", "MemTotal: 1000 kB\nMemAvailable: 125 kB\n")?
         http.ClientStubCtrl.on_get("/health", 503, "")
         http.ClientStubCtrl.on_get("/v1/models", 503, "")
-        let polls = std.sync.Channel.new<str>(1)
+        let polls = std.sync.Channel.new<PollTarget>(1)
         let events = std.sync.Channel.new<Update>(2)
         defer std.sync.Channel.release(move polls)
         defer std.sync.Channel.release(move events)
-        assert polls.try_send(DEFAULT_ENDPOINT.clone()).is_ok()
+        assert polls.try_send(.Fixed(DEFAULT_ENDPOINT)).is_ok()
         std.sync.Channel.close(polls)
         watch_server(polls, events, .Remote, ["/weights"])
         let s = Console { mode: .Remote, checking: true }

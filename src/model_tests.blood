@@ -568,13 +568,13 @@ test "local GGUF discovery covers all roots, deduplicates, and keeps only chat m
 }
 
 test "startup URL precedes port and only validated loopback endpoints survive" {
-    provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()) } { assert startup_endpoint() == DEFAULT_ENDPOINT }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()) } { assert startup_console().endpoint == DEFAULT_ENDPOINT }
     let env = std.sys.EnvMap.from([("HEXENGINE_PORT", "9001")])?
-    provide { std.sys.Env.Fixed(move env) } { assert startup_endpoint() == "http://127.0.0.1:9001" }
+    provide { std.sys.Env.Fixed(move env) } { assert startup_console().endpoint == "http://127.0.0.1:9001" }
     let url = std.sys.EnvMap.from([("HEXENGINE_PORT", "9001"), ("HEXENGINE_URL", "http://127.0.0.1:9123")])?
-    provide { std.sys.Env.Fixed(move url) } { assert startup_endpoint() == "http://127.0.0.1:9123" }
+    provide { std.sys.Env.Fixed(move url) } { assert startup_console().endpoint == "http://127.0.0.1:9123" }
     let bad = std.sys.EnvMap.from([("HEXENGINE_PORT", "80/path"), ("HEXENGINE_URL", "http://127.0.0.1:90@external")])?
-    provide { std.sys.Env.Fixed(move bad) } { assert startup_endpoint() == DEFAULT_ENDPOINT }
+    provide { std.sys.Env.Fixed(move bad) } { assert startup_console().endpoint == DEFAULT_ENDPOINT }
 }
 
 test "max tokens clamps to 16 through 2048 without adding backend or a fixed schema" {
@@ -668,7 +668,7 @@ test "telemetry chart is absent until the second sample and URL Enter commits th
     let _ = scene.eph.focus_to(details.child("address").child("endpoint"))
     scene.input_with(mut s, .Key { key: .Enter }, draw, event_for_test)
     assert s.endpoint == "http://127.0.0.1:8093" && s.checking && !s.connected
-    apply_update(mut s, .Status { endpoint: DEFAULT_ENDPOINT, value: parse_health(HEALTH_JSON), models: [], has_catalog: false })
+    apply_update(mut s, .Status { server: Server {}, value: parse_health(HEALTH_JSON), models: [], has_catalog: false })
     assert !s.connected && s.checking
 }
 
@@ -778,10 +778,10 @@ test "live empty catalog stays online and never offers disk weights" {
         http.ClientStubCtrl.on_get("/health", 404, "")
         http.ClientStubCtrl.on_get("/v1/models", 200, r#"{"object":"list","data":[]}"#)
         let events = std.sync.Channel.new<Update>(2)
-        let polls = std.sync.Channel.new<str>(1)
+        let polls = std.sync.Channel.new<PollTarget>(1)
         defer std.sync.Channel.release(move events)
         defer std.sync.Channel.release(move polls)
-        assert polls.try_send(DEFAULT_ENDPOINT.clone()).is_ok()
+        assert polls.try_send(.Fixed(DEFAULT_ENDPOINT)).is_ok()
         std.sync.Channel.close(polls)
         monitor(polls, events, ["/weights"])
         let s = Console {}

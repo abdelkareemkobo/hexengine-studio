@@ -1,8 +1,7 @@
 namespace studio
 
-// In ui 0.0.19 the shared editor supplies multiline layout and accessibility,
-// but only single-line fields dispatch FieldChange. Use the toolkit's document,
-// shortcut and grapheme APIs for one selection and undo history across all rows.
+// Use the toolkit's document, shortcut and grapheme APIs for one selection
+// and undo history across all rows.
 priv struct Draft {
     doc: ui.doc.Document = ui.doc.Document.new("", ui.doc.HistoryLimit {}),
     selection: ui.FieldSelection = ui.FieldSelection {},

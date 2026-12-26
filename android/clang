@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Blood 0.0.19 has no Android manifest link section. At the cdylib link
+# Blood has no Android manifest link section. At the cdylib link
 # include the NDK host and expose the Activity and JNI entry points as well.
 set -eu
 args=()

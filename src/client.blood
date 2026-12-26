@@ -82,7 +82,8 @@ priv fn parse_choice(root: std.json.Cursor, stream: bool) -> Piece fails { std.j
     let finish = choice.str_or("finish_reason", "")?
     let data = choice.field(if stream { "delta" } else { "message" })?
     let calls: Vec<ToolCall> = []
-    if data.opt_field("tool_calls")? is .Some(items) {
+    if data.opt_field("tool_calls")? is .Some(array) {
+        let items = array
         while items.next_elem()? is .Some(item) {
             let index = item.u64_or("index", calls.len())?
             let function = item.field("function")?
@@ -192,7 +193,7 @@ priv fn complete(req: Request, events: std.sync.Channel<Update>, current: std.sy
     }
 }
 
-priv fn watch_server(polls: std.sync.Channel<str>, events: std.sync.Channel<Update>, mode: ServerMode, dirs: Vec<str>)
+priv fn watch_server(polls: std.sync.Channel<PollTarget>, events: std.sync.Channel<Update>, mode: ServerMode, dirs: Vec<str>)
     needs { std.sys.Fs, http.Client } {
     match mode {
         .Local => provide { TelemetrySource.Platform } { monitor(polls, events, dirs) }
@@ -200,18 +201,19 @@ priv fn watch_server(polls: std.sync.Channel<str>, events: std.sync.Channel<Upda
     }
 }
 
-priv fn monitor(polls: std.sync.Channel<str>, events: std.sync.Channel<Update>, dirs: Vec<str>)
+priv fn monitor(polls: std.sync.Channel<PollTarget>, events: std.sync.Channel<Update>, dirs: Vec<str>)
     needs { TelemetrySource, std.sys.Fs, http.Client } {
-    while (try polls.recv()) is .Ok(endpoint) {
+    while (try polls.recv()) is .Ok(target) {
         if events.send(.Sample(TelemetrySource.sample())).is_err() { break }
-        let value = health_check(endpoint) ?? .None
-        let catalog = list_models(endpoint) ?? .None
+        let server = resolve_server(move target)
+        let value = health_check(server.endpoint) ?? .None
+        let catalog = list_models(server.endpoint) ?? .None
         let has_catalog = catalog.is_some()
         let models = match move catalog {
             .Some(cards) => move cards
             .None => if value.is_none() { local_models(dirs) } else { [] }
         }
-        if events.send(.Status { endpoint, value, models, has_catalog }).is_err() { break }
+        if events.send(.Status { server, value, models, has_catalog }).is_err() { break }
     }
 }
 

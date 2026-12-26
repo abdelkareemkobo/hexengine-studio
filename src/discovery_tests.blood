@@ -1,0 +1,194 @@
+namespace studio
+
+priv const STATE_JSON: str = """
+    {
+        "schema_version": 1, "pid": 123, "host": "0.0.0.0", "port": 8089,
+        "base_url": "http://127.0.0.1:8089", "model": "alpha", "alias": "chat",
+        "backend": "npu", "ctx": 4096, "started_unix_s": 1798200000,
+        "endpoints": ["/health", "/v1/models", "/v1/chat/completions"]
+    }
+    """
+
+priv fn check_state_path(vars: [(str, str)], expected: str) fails { std.Malformed } {
+    let env = std.sys.EnvMap.from(vars)?
+    provide { std.sys.Env.Fixed(move env) } { assert state_file_path() == expected }
+}
+
+test "state path follows hexnpu priority and skips empty variables" {
+    check_state_path([("HEXENGINE_STATE_FILE", "custom.json"), ("XDG_STATE_HOME", "/xdg"),
+        ("HOME", "/home"), ("LOCALAPPDATA", "C:/Local")], "custom.json")?
+    check_state_path([("HEXENGINE_STATE_FILE", ""), ("XDG_STATE_HOME", "/xdg/"), ("HOME", "/home"),
+        ("LOCALAPPDATA", "C:/Local")], "/xdg/hexengine/state.json")?
+    check_state_path([("XDG_STATE_HOME", ""), ("HOME", "/home"), ("LOCALAPPDATA", "C:/Local")],
+        "/home/.local/state/hexengine/state.json")?
+    check_state_path([("HOME", ""), ("LOCALAPPDATA", "C:/Local")], "C:/Local/hexengine/state.json")?
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()) } { assert state_file_path().is_empty() }
+}
+
+test "missing, unreadable and malformed state records fall back without a model" {
+    let env = std.sys.EnvMap.from([("HEXENGINE_STATE_FILE", "/state.json")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs } {
+        let s = startup_console()
+        assert resolve_server(poll_target(s)).endpoint == DEFAULT_ENDPOINT
+        std.sys.write_text("/real", STATE_JSON)?
+        std.sys.Fs.symlink("/real", s.state_file)?
+        assert resolve_server(poll_target(s)).endpoint == DEFAULT_ENDPOINT
+        std.sys.Fs.remove(s.state_file)?
+        for bad in ["", "{", "{}", "$STATE_JSON trailing", STATE_JSON.replace("version\": 1", "version\": 2"),
+                STATE_JSON.replace("base_url", "missing"), STATE_JSON.replace("http://127.0.0.1:8089", ""),
+                STATE_JSON.replace("8089\"", "0\""), STATE_JSON.replace("8089\"", "8089/path\""),
+                STATE_JSON.replace("127.0.0.1", "external.test")] {
+            std.sys.write_text(s.state_file, bad)?
+            let server = resolve_server(poll_target(s))
+            assert server.endpoint == DEFAULT_ENDPOINT && server.model.is_empty() && server.instance.is_none()
+        }
+    }
+}
+
+test "explicit URL and port bypass even a valid state file" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/state.json", STATE_JSON)?
+        let env = std.sys.EnvMap.from([("HEXENGINE_STATE_FILE", "/state.json"), ("HEXENGINE_PORT", "9001"),
+            ("HEXENGINE_URL", "http://127.0.0.1:9123")])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let server = resolve_server(poll_target(startup_console()))
+            assert server.endpoint == "http://127.0.0.1:9123" && server.model.is_empty()
+        }
+        let port = std.sys.EnvMap.from([("HEXENGINE_STATE_FILE", "/state.json"), ("HEXENGINE_PORT", "8080")])?
+        provide { std.sys.Env.Fixed(move port) } {
+            let server = resolve_server(poll_target(startup_console()))
+            assert server.endpoint == DEFAULT_ENDPOINT && server.instance.is_none()
+        }
+    }
+}
+
+priv fn poll_once(mut s: Console) needs { std.sys.Fs, http.Client } {
+    let io = transport()
+    defer release_transport(move io)
+    let now = s.last_poll + 1_000_000_000
+    let _ = pump(mut s, io, now)
+    io.polls.close()
+    watch_server(io.polls, io.events, s.mode, [])
+    let _ = pump(mut s, io, now)
+}
+
+test "the polling worker follows published endpoints and model changes without leaking history" {
+    let env = std.sys.EnvMap.from([("XDG_STATE_HOME", "/state")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/health", 404, "")
+        http.ClientStubCtrl.on_get("/v1/models", 200, r#"{"data":[{"id":"beta"},{"id":"team/alpha.gguf"}]}"#)
+        let s = startup_console()
+        poll_once(mut s)
+        assert s.endpoint == DEFAULT_ENDPOINT && current_model(s) == "beta"
+        s.turns.push(Turn { prompt: "private", answer: "earlier", start_ns: 0 })
+        std.sys.Fs.make_dir_all("/state/hexengine")?
+        std.sys.Fs.write_atomic("/state/hexengine/state.json", STATE_JSON)?
+        poll_once(mut s)
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 4 && requests[2].url == "http://127.0.0.1:8089/health"
+        assert requests[3].url == "http://127.0.0.1:8089/v1/models"
+        assert s.endpoint == "http://127.0.0.1:8089" && s.endpoint_draft == s.endpoint && s.connected
+        assert s.selected_model == "team/alpha.gguf" && s.history_start == 1
+        let .Ok(req) = build_request(s, "next") else { assert false; return }
+        assert req.endpoint == s.endpoint && !req.body.contains("private") && !req.body.contains("earlier")
+        assert std.json.Cursor.new(req.body).field("model")?.as_str()? == "team/alpha.gguf"
+        s.turns.push(Turn { prompt: "next", answer: "answer", start_ns: 1 })
+        std.sys.Fs.write_atomic(s.state_file, STATE_JSON.replace("alpha", "beta"))?
+        poll_once(mut s)
+        assert current_model(s) == "beta" && s.history_start == 1
+        std.sys.Fs.write_atomic(s.state_file, STATE_JSON.replace("123", "456"))?
+        poll_once(mut s)
+        assert s.history_start == 2 && current_model(s) == "team/alpha.gguf"
+        std.sys.Fs.remove(s.state_file)?
+        poll_once(mut s)
+        assert s.endpoint == DEFAULT_ENDPOINT && s.endpoint_draft == DEFAULT_ENDPOINT
+    }
+}
+
+test "state hints never assert connectivity or override the server catalog" {
+    let env = std.sys.EnvMap.from([("HEXENGINE_STATE_FILE", "/state.json")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        std.sys.write_text("/state.json", STATE_JSON)?
+        let s = startup_console()
+        http.ClientStubCtrl.on_get("/health", 503, "")
+        http.ClientStubCtrl.on_get("/v1/models", 503, "")
+        poll_once(mut s)
+        assert s.endpoint == "http://127.0.0.1:8089" && current_model(s) == "alpha"
+        assert !s.connected && !can_send(s)
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/health", 200, HEALTH_JSON)
+        http.ClientStubCtrl.on_get("/v1/models", 200, SERVER_MODELS)
+        poll_once(mut s)
+        assert current_model(s) == "Qwen3-8B-Q4_K_M" && can_send(s)
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/health", 404, "")
+        http.ClientStubCtrl.on_get("/v1/models", 200, r#"{"data":[]}"#)
+        poll_once(mut s)
+        assert s.no_chat && !can_send(s) && s.active_model_id.is_empty()
+    }
+}
+
+test "a server edit survives discovery and committing it supersedes queued polls" {
+    let env = std.sys.EnvMap.from([("HEXENGINE_STATE_FILE", "/state.json")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let s = startup_console()
+        std.sys.write_text(s.state_file, STATE_JSON)?
+        let manual = "http://127.0.0.1:9123"
+        let _ = on(mut s, .Endpoint(manual.clone()), 1)
+        poll_once(mut s)
+        assert s.endpoint_draft == manual && s.endpoint == "http://127.0.0.1:8089"
+        let late = resolve_server(poll_target(s))
+        let _ = on(mut s, .Poll, 2)
+        apply_update(mut s, .Status { server: late, value: parse_health(HEALTH_JSON), models: [], has_catalog: false })
+        assert s.endpoint == manual && s.state_file.is_empty() && !s.connected
+        poll_once(mut s)
+        assert s.endpoint == manual && http.ClientStubCtrl.requests()[2].url == "$manual/health"
+    }
+}
+
+test "remote discovery requires opt-in and only selects models from the server" {
+    let env = std.sys.EnvMap.from([("HEXENGINE_REMOTE", "1"), ("HEXENGINE_STATE_FILE", "/state.json")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let s = startup_console(server_mode())
+        std.sys.write_text(s.state_file, STATE_JSON.replace("127.0.0.1", "core.test"))?
+        http.ClientStubCtrl.on_get("/health", 503, "")
+        http.ClientStubCtrl.on_get("/v1/models", 503, "")
+        poll_once(mut s)
+        assert s.endpoint == "http://core.test:8089" && s.selected_model.is_empty() && !s.connected
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/health", 404, "")
+        http.ClientStubCtrl.on_get("/v1/models", 200, r#"{"data":[{"id":"remote"}]}"#)
+        poll_once(mut s)
+        assert current_model(s) == "remote"
+        std.sys.write_text(s.state_file, STATE_JSON.replace("127.0.0.1", "user@core.test"))?
+        poll_once(mut s)
+        assert s.endpoint == DEFAULT_ENDPOINT
+    }
+}
+
+test "state polling preserves a manual model choice and waits for an active turn" {
+    let env = std.sys.EnvMap.from([("HEXENGINE_STATE_FILE", "/state.json")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let s = startup_console()
+        std.sys.write_text(s.state_file, STATE_JSON)?
+        http.ClientStubCtrl.on_get("/health", 404, "")
+        http.ClientStubCtrl.on_get("/v1/models", 200, r#"{"data":[{"id":"alpha"},{"id":"beta"}]}"#)
+        poll_once(mut s)
+        let .Some(load) = select_model(mut s, "beta") else { assert false; return }
+        apply_update(mut s, .Loaded { id: load.id, result: .Ok(()) })
+        poll_once(mut s)
+        assert current_model(s) == "beta"
+        set_draft(mut s, "question")
+        let .Some(req) = begin_turn(mut s, 1) else { assert false; return }
+        std.sys.write_text(s.state_file, STATE_JSON.replace("123", "456"))?
+        poll_once(mut s)
+        assert s.busy && s.endpoint == req.endpoint && !s.polling
+        apply_reply(mut s, .Text { delta: Delta { text: "reply" }, at: 2 })
+        apply_reply(mut s, .Complete)
+        let .Ok(next) = build_request(s, "new") else { assert false; return }
+        assert !next.body.contains("question") && !next.body.contains("reply")
+        poll_once(mut s)
+        assert s.instance is .Some(instance) && instance.pid == 456 && s.history_start == 1
+        assert current_model(s) == "alpha" && s.turns[0].answer == "reply"
+    }
+}

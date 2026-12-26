@@ -1,5 +1,6 @@
 Package {
     name: "studio",
+    toolchain: "0.0.23",
     version: "0.1.0",
     entry: "studio.main",
     ffi: Ffi { symbols: ["blood_android_open", "blood_android_close", "blood_android_snapshot", "blood_android_event",

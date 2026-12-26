@@ -66,13 +66,6 @@ priv fn endpoint_help(mode: ServerMode) -> str {
 
 priv const DEFAULT_ENDPOINT: str = "http://127.0.0.1:8080"
 
-priv fn startup_endpoint(mode: ServerMode = .Local) -> str needs { std.sys.Env } {
-    let url = std.sys.Env.var("HEXENGINE_URL") ?? ""
-    if server_endpoint(url, mode) is .Some(valid) { return move valid }
-    let port = (std.sys.Env.var("HEXENGINE_PORT") ?? "").trim()
-    loopback("http://127.0.0.1:$port") ?? DEFAULT_ENDPOINT
-}
-
 @derive(Copy, Eq)
 priv enum Preset { Kernel, Hmx, Arabic }
 
@@ -294,6 +287,8 @@ priv struct Console {
     history_start: u64 = 0,
     endpoint: str = DEFAULT_ENDPOINT,
     endpoint_draft: str = DEFAULT_ENDPOINT,
+    state_file: str = "",
+    instance: Option<ServerInstance> = .None,
     no_chat: bool = false,
     has_catalog: bool = false,
     health: Option<Health> = .None,
@@ -302,6 +297,7 @@ priv struct Console {
     // The highlighted row may be pending. Chat always uses the committed ID.
     selected_model: str = "",
     active_model_id: str = "",
+    manual_model: bool = false,
     switching: bool = false,
     load_on_send: bool = false,
     epoch: u64 = 0,
@@ -373,7 +369,8 @@ priv fn catalog_id(models: Vec<DiskModelCard>, hint: str) -> str {
     ""
 }
 
-priv fn discover(mut s: Console, move health: Option<Health>, move models: Vec<DiskModelCard>, has_catalog: bool) {
+priv fn discover(mut s: Console, move health: Option<Health>, move models: Vec<DiskModelCard>, has_catalog: bool,
+    state_model: str = "") {
     s.connected = has_catalog || health.is_some()
     s.has_catalog = has_catalog
     s.models.clear()
@@ -382,19 +379,30 @@ priv fn discover(mut s: Console, move health: Option<Health>, move models: Vec<D
     }
     s.no_chat = has_catalog && s.models.is_empty()
     observe(mut s, move health)
-    if s.switching || s.busy || !s.connected { return }
+    if s.switching || s.busy { return }
+    if !s.connected {
+        if s.mode == .Local && s.instance.is_some() && !s.manual_model {
+            let eligible = !state_model.is_empty() && chat_model(DiskModelCard { id: state_model.clone() })
+            s.active_model_id = if eligible { state_model.clone() } else { "" }
+            s.selected_model = s.active_model_id.clone()
+        }
+        return
+    }
 
-    // A server's explicit active flag wins over a stale health display name,
-    // a disk filename or a legacy owner hint. Preserve a manual choice on
-    // request-routed servers that never report the active flag.
+    // An explicit active flag wins. Preserve manual choices on request-routed
+    // servers. Use state.json only to match an eligible ID after live hints.
     let initial = ""
     for card in s.models {
         if card.active && !card.legacy_active { initial = card.id.clone(); break }
     }
-    if initial.is_empty() {
+    if !initial.is_empty() {
+        s.manual_model = false
+        s.load_on_send = false
+    } else if s.manual_model || state_model.is_empty() {
         initial = catalog_id(s.models, s.selected_model)
-    } else { s.load_on_send = false }
+    }
     if initial.is_empty() {
+        s.manual_model = false
         s.load_on_send = false
         for card in s.models { if card.active { initial = card.id.clone(); break } }
     }
@@ -403,6 +411,7 @@ priv fn discover(mut s: Console, move health: Option<Health>, move models: Vec<D
         else if chat_model(DiskModelCard { id: h.model.clone() }) { initial = h.model.clone() }
         else { s.no_chat = true }
     }
+    if has_catalog && initial.is_empty() { initial = catalog_id(s.models, state_model) }
     if has_catalog && !s.models.is_empty() && initial.is_empty() { initial = s.models[0].id.clone() }
     s.active_model_id = initial.clone()
     s.selected_model = move initial
@@ -499,6 +508,7 @@ priv fn select_model(mut s: Console, id: str) -> Option<ModelSwitchReq> {
     s.selected_model = id.clone()
     if !s.connected {
         s.active_model_id = id.clone()
+        s.manual_model = true
         s.load_on_send = true
         return .None
     }
@@ -509,7 +519,7 @@ priv fn select_model(mut s: Console, id: str) -> Option<ModelSwitchReq> {
 priv enum Reply { Text { delta: Delta, at: u64 }, Complete, Failed(str) }
 
 priv enum Update {
-    Status { endpoint: str, value: Option<Health>, models: Vec<DiskModelCard>, has_catalog: bool },
+    Status { server: Server, value: Option<Health>, models: Vec<DiskModelCard>, has_catalog: bool },
     Loaded { id: u64, result: Result<(), str> },
     Sample(Sensors),
     Chat { id: u64, reply: Reply },
@@ -581,8 +591,9 @@ priv fn apply_reply(mut s: Console, move reply: Reply) {
 
 priv fn apply_update(mut s: Console, move event: Update) {
     match move event {
-        .Status { endpoint, value, models, has_catalog } => {
-            if s.endpoint == endpoint { discover(mut s, move value, move models, has_catalog) }
+        .Status { server, value, models, has_catalog } => {
+            if !accept_server(mut s, server) { return }
+            discover(mut s, move value, move models, has_catalog, server.model)
         }
         .Sample(sample) => s.sensors = sample
         .Chat { id, reply } => {
@@ -595,6 +606,7 @@ priv fn apply_update(mut s: Console, move event: Update) {
             match move result {
                 .Ok(()) => {
                     s.active_model_id = s.selected_model.clone()
+                    s.manual_model = true
                     s.load_on_send = false
                     s.notice = ""
                     s.connected = true

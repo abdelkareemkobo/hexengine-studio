@@ -202,9 +202,9 @@ priv fn server_banner(s: Console, mut v: ui.View<Msg>, width: f32) {
                 label(mut v, "help", if s.touch { "Check the URL in Server." } else { "Check the URL in Telemetry." }, 12.5, ui.FACE_REGULAR, SECONDARY)
             } else if width < 490.0 {
                 label(mut v, "offline", "Server offline (${s.endpoint})", 12.5, ui.FACE_MEDIUM, INK)
-                label(mut v, "help", "Run hexnpu --serve", 12.5, ui.FACE_REGULAR, SECONDARY)
+                label(mut v, "help", "Run hexnpu serve", 12.5, ui.FACE_REGULAR, SECONDARY)
             } else {
-                label(mut v, "offline", "Server offline (${s.endpoint}) · Run hexnpu --serve", 12.5, ui.FACE_REGULAR, INK)
+                label(mut v, "offline", "Server offline (${s.endpoint}) · Run hexnpu serve", 12.5, ui.FACE_REGULAR, INK)
             }
         }
         action(mut v, "reconnect", "Reconnect", .Poll, s.touch)

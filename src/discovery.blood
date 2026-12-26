@@ -1,0 +1,74 @@
+namespace studio
+
+// hexnpu serve publishes this record atomically and updates it on model changes.
+@derive(std.Json)
+priv struct ServerStateRecord {
+    schema_version: u32,
+    pid: u32,
+    host: str,
+    port: u16,
+    base_url: str,
+    model: str,
+    alias: str,
+    backend: str,
+    ctx: u32,
+    started_unix_s: i64,
+    endpoints: Vec<str>,
+}
+
+priv fn state_file_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("HEXENGINE_STATE_FILE") is .Some(path) { return path }
+    let relative = "hexengine/state.json"
+    if std.sys.Env.var_non_empty("XDG_STATE_HOME") is .Some(root) { return std.path.join(root, relative) }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) { return std.path.join(home, ".local/state/$relative") }
+    if std.sys.Env.var_non_empty("LOCALAPPDATA") is .Some(root) { return std.path.join(root, relative) }
+    ""
+}
+
+priv fn startup_console(mode: ServerMode = .Local) -> Console needs { std.sys.Env } {
+    let url = std.sys.Env.var("HEXENGINE_URL") ?? ""
+    let configured = server_endpoint(url, mode)
+    if configured.is_none() && std.sys.Env.var_non_empty("HEXENGINE_PORT") is .Some(port) {
+        configured = loopback("http://127.0.0.1:${port.trim()}")
+    }
+    if configured is .Some(endpoint) {
+        return Console { mode, endpoint_draft: endpoint.clone(), endpoint, checking: true }
+    }
+    Console { mode, state_file: state_file_path(), checking: true }
+}
+
+priv enum PollTarget {
+    Fixed(str),
+    StateFile { path: str, mode: ServerMode },
+}
+
+priv fn poll_target(s: Console) -> PollTarget {
+    if s.state_file.is_empty() { .Fixed(s.endpoint.clone()) }
+    else { .StateFile { path: s.state_file.clone(), mode: s.mode } }
+}
+
+@derive(Copy, Eq)
+priv struct ServerInstance { pid: u32, started_unix_s: i64 }
+
+priv struct Server {
+    endpoint: str = DEFAULT_ENDPOINT,
+    instance: Option<ServerInstance> = .None,
+    model: str = "",
+}
+
+priv fn read_server_state(path: str, mode: ServerMode) -> Option<Server> needs { std.sys.Fs } {
+    let bytes = (try std.sys.Fs.read_regular_bounded_nofollow(path, 1_048_576)).ok()?
+    let record = (try std.json.decode_bytes<ServerStateRecord>(bytes)).ok()?
+    if record.schema_version != 1 { return .None }
+    // A wildcard bind address has a connectable loopback base_url.
+    let endpoint = server_endpoint(record.base_url, mode)?
+    let instance = ServerInstance { pid: record.pid, started_unix_s: record.started_unix_s }
+    .Some(Server { endpoint, instance: .Some(instance), model: record.model.trim() })
+}
+
+priv fn resolve_server(move target: PollTarget) -> Server needs { std.sys.Fs } {
+    match move target {
+        .Fixed(endpoint) => Server { endpoint }
+        .StateFile { path, mode } => read_server_state(path, mode) ?? Server {}
+    }
+}

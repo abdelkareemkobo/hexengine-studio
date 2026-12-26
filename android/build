@@ -2,10 +2,10 @@
 # Build and sign one arm64-v8a debug APK. No Gradle, emulator or daemon.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-export XDG_CACHE_HOME="$PWD/.blood/cache" TMPDIR="$PWD/.blood/tmp"
+export TMPDIR="$PWD/.blood/tmp"
 export STUDIO_OUT="$PWD/.blood/android"
 out=$STUDIO_OUT
-mkdir -p "$TMPDIR" "$XDG_CACHE_HOME" "$out"/{o,classes,ui/mac,ui/android/host,lib/arm64-v8a}
+mkdir -p "$TMPDIR" "$out"/{o,classes,ui/mac,ui/android/host,lib/arm64-v8a}
 if [[ -n ${JAVA_HOME:-} ]]; then export PATH="$JAVA_HOME/bin:$PATH"; fi
 tools=${BUILD_TOOLS:-"${ANDROID_HOME:?Set ANDROID_HOME}/build-tools/35.0.0"}
 jar=${ANDROID_JAR:-"$ANDROID_HOME/platforms/android-36/android.jar"}
@@ -14,17 +14,13 @@ export BLOOD_CC="$PWD/android/clang"
 blood pkg fetch
 
 # Registry packages are separate trees. Recreate the upstream relative
-# includes in build output, without editing anything under .blood/pkgs.
-pkg() {
-    local hash
-    hash=$(awk -F'"' -v name="$1" '$1 ~ /name: / {hit = ($2 == name)}
-        hit && $1 ~ /hash: / {sub(/^blake3:/,"",$2); print $2; exit}' package.lock)
-    [[ $hash =~ ^[0-9a-f]{64}$ ]] || exit 1
-    printf '%s/.blood/pkgs/%s' "$PWD" "$hash"
+# includes in build output, leaving the package cache untouched.
+package_path() {
+    blood --json pkg info "$1" | jq -er '.cache_path'
 }
-ui=$(pkg ui)
-mobile=$(pkg ui.android)
-install -m644 "$ui"/ui_{host_abi,host_abi_gen,clips}.h "$out/ui/"
+ui=$(package_path ui)
+mobile=$(package_path ui.android)
+install -m644 "$ui"/ui_{host_abi,host_abi_gen,clips,icons}.h "$out/ui/"
 install -m644 "$ui/mac/ui_types.h" "$out/ui/mac/"
 install -m644 "$mobile/AndroidApp.h" "$out/ui/android/"
 install -m644 "$mobile"/host/{*.h,native_activity.c} "$out/ui/android/host/"
