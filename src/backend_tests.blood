@@ -1,0 +1,354 @@
+namespace studio
+
+pub layer BackendProcess.Stub: BackendProcess {
+    fn start(_binary: str, _model: str) -> Launch { .Failed }
+    fn exited(_child: Child) -> bool { false }
+    fn stop(_child: Child) {}
+}
+
+test "backend waits for offline discovery" {
+    provide { BackendProcess.Stub } {
+        let b = Backend { binary: "/bin/core" }
+        assert manage_backend(mut b, 0, true, Server {}, true, "model").is_empty()
+        assert manage_backend(mut b, 0, true, Server { fixed: true }, false, "model").is_empty()
+        assert b.attempts == 0
+    }
+}
+
+test "autostart honors mode, pins, opt out and explicit executable paths" {
+    assert sibling_binary("/opt/Studio App/studio", .Linux) == "/opt/Studio App/hexnpu"
+    assert sibling_binary(r"C:\Program Files\Studio\studio.exe", .Windows) == r"C:\Program Files\Studio\hexnpu.exe"
+    assert sibling_binary("", .Windows).is_empty()
+    let env = std.sys.EnvMap.from([("HEXENGINE_BIN", "/custom/hex npu")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.Process.Test } {
+        if std.os.target() is .Linux | .Windows { assert backend_binary(.Local) == "/custom/hex npu" }
+        assert backend_binary(.Remote).is_empty()
+    }
+    for (key, value) in [("HEXENGINE_NO_AUTOSTART", "1"), ("HEXENGINE_PORT", "8080"),
+            ("HEXENGINE_URL", DEFAULT_ENDPOINT), ("HEXENGINE_URL", "invalid"), ("HEXENGINE_PORT", "invalid")] {
+        let pinned = std.sys.EnvMap.from([(key.clone(), value.clone()), ("HEXENGINE_BIN", "/custom")])?
+        provide { std.sys.Env.Fixed(move pinned), std.sys.Process.Test } {
+            assert backend_binary(.Local).is_empty()
+        }
+    }
+}
+
+priv fn metadata_string(mut bytes: std.bytes.Bytes, text: str) {
+    bytes.push_u64_le(text.len())
+    bytes.push_str(text)
+}
+
+// A vocabulary extending beyond the discovery prefix, as in a real chat model.
+priv fn chat_fixture(arch: str) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("GGUF")
+    bytes.push_u32_le(3)
+    bytes.push_u64_le(1)
+    bytes.push_u64_le(3)
+    metadata_string(mut bytes, "general.architecture")
+    bytes.push_u32_le(gguf.ValueType.String.to_u32())
+    metadata_string(mut bytes, arch)
+    metadata_string(mut bytes, "$arch.block_count")
+    bytes.push_u32_le(gguf.ValueType.Uint32.to_u32())
+    bytes.push_u32_le(8)
+    metadata_string(mut bytes, "tokenizer.ggml.tokens")
+    bytes.push_u32_le(gguf.ValueType.Array.to_u32())
+    bytes.push_u32_le(gguf.ValueType.String.to_u32())
+    bytes.push_u64_le(1)
+    bytes.push_u64_le(65536)
+    bytes.resize(66000, 'a')
+    bytes.into_vec()
+}
+
+test "launch uses directory priority then sorted eligible filenames and skips unusable weights" {
+    provide { std.sys.MemFs } {
+        let dirs: Vec<str> = ["/my weights", "/other"]
+        for dir in dirs { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.write_text("/my weights/empty.gguf", "")?
+        std.sys.write_text("/my weights/broken.gguf", "GGUF")?
+        std.sys.Fs.write("/my weights/unknown.gguf", chat_fixture("whisper"))?
+        std.sys.Fs.write("/my weights/draft.gguf", chat_fixture("llama"))?
+        assert launch_model(dirs, local_models(dirs)).is_empty()
+        std.sys.Fs.write("/other/a.gguf", chat_fixture("llama"))?
+        std.sys.Fs.write("/my weights/z.gguf", chat_fixture("qwen2"))?
+        std.sys.Fs.write("/my weights/chat.GGUF", chat_fixture("qwen3"))?
+        assert launch_model(dirs, local_models(dirs)) == "/my weights/chat.GGUF"
+    }
+}
+
+priv struct Calls {
+    starts: Atomic<u64> = Atomic.new<u64>(0),
+    stops: Atomic<u64> = Atomic.new<u64>(0),
+    reaped: Atomic<u64> = Atomic.new<u64>(0),
+}
+
+@derive(Copy, Show, Eq)
+priv enum ProcessEvent { Poll, Fail, Exit, Busy, Healthy, Published, Own, Switch, Shutdown, Tick }
+
+priv fn record(calls: Calls, event: ProcessEvent) {
+    match event {
+        .Exit => { let _ = calls.reaped.fetch_add(1, .Relaxed) }
+        .Shutdown => { let _ = calls.stops.fetch_add(1, .Relaxed) }
+        _ => { let _ = calls.starts.fetch_add(1, .Relaxed) }
+    }
+}
+
+priv layer BackendProcess.Fake(calls: view Calls, move event: ProcessEvent): BackendProcess {
+    fn start(binary: str, model: str) -> Launch {
+        assert binary == "/bin/core" && model == "/models/a.gguf"
+        if event == .Busy { return .Busy }
+        record(calls, .Poll)
+        if event == .Fail { return .Failed }
+        .Started(Child { pid: 100, process: 42 })
+    }
+
+    fn exited(child: Child) -> bool {
+        assert child.pid == 100 && child.process == 42
+        if event != .Exit { return false }
+        record(calls, .Exit)
+        true
+    }
+
+    fn stop(child: Child) {
+        assert child.pid == 100 && child.process == 42
+        record(calls, .Shutdown)
+    }
+}
+
+test "close and external takeover stop the child exactly once and never stop a discovered PID" {
+    let calls = Calls {}
+    provide { BackendProcess.Fake(calls, .Poll) } {
+        let b = Backend { binary: "/bin/core" }
+        let external = Server { instance: .Some(ServerInstance { pid: 500, started_unix_s: 3 }) }
+        let own = Server { instance: .Some(ServerInstance { pid: 100, started_unix_s: 1 }) }
+        for enabled in [false, true] {
+            let _ = manage_backend(mut b, 0, enabled, external, false, "/models/a.gguf")
+        }
+        assert b.attempts == 0
+        for i in 0..2 {
+            let _ = manage_backend(mut b, i, true, Server {}, false, "/models/a.gguf")
+            let _ = manage_backend(mut b, i, true, own, true, "")
+            let _ = manage_backend(mut b, i, true, Server {}, false, "/models/a.gguf")
+            assert calls.starts.load(.Relaxed) == i + 1 && b.child.is_some()
+            let _ = manage_backend(mut b, i, i == 0, external, false, "")
+            assert calls.stops.load(.Relaxed) == i + 1 && b.child.is_none()
+        }
+        stop_backend(mut b)
+        assert calls.stops.load(.Relaxed) == 2
+    }
+}
+
+test "failed launches back off from the last failure and stop after three restarts" {
+    let calls = Calls {}
+    let b = Backend { binary: "/bin/core" }
+    provide { BackendProcess.Fake(calls, .Fail) } {
+        for second in [0u64, 2, 6, 14] {
+            if second > 0 {
+                let _ = manage_backend(mut b, second * 1_000_000_000 - 1, true, Server {}, false, "/models/a.gguf")
+                assert b.retry_at == second * 1_000_000_000
+            }
+            let notice = manage_backend(mut b, second * 1_000_000_000, true, Server {}, false, "/models/a.gguf")
+            assert notice.contains("failed")
+        }
+        assert manage_backend(mut b, 80_000_000_000, true, Server {}, false, "/models/a.gguf").contains("failed")
+        assert calls.starts.load(.Relaxed) == 4 && b.child.is_none()
+    }
+}
+
+priv fn offline_core() needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.on_error(.Get, .Url("$DEFAULT_ENDPOINT/health"), .Connect("refused"))
+    http.ClientStubCtrl.on_error(.Get, .Url("$DEFAULT_ENDPOINT/v1/models"), .Connect("refused"))
+}
+
+priv fn worker_polls(mode: ServerMode = .Local, path: str = "/state.json") -> Console
+    needs { std.sys.Fs, PlatformMemory, std.sys.Clock, http.Client, BackendProcess } {
+    let io = transport()
+    defer release_transport(move io)
+    let s = Console { mode, state_file: .Some(path.clone()) }
+    assert io.polls.try_send(poll_target(s)).is_ok()
+    io.polls.close()
+    watch_server(io, mode, ["/models"], "/bin/core")
+    while io.events.try_recv() is .Ok(event) { apply_update(mut s, move event) }
+    s
+}
+
+test "poller requires a binary and chat model, respects external discovery, and drains its child on close" {
+    let calls = Calls {}
+    provide { std.sys.MemFs, PlatformMemory, std.sys.Clock.Fixed, BackendProcess.Fake(calls, .Poll),
+        http.Client.Stub(http.ClientStubConfig.empty()) } {
+        offline_core()
+        std.sys.Fs.make_dir_all("/bin")?
+        std.sys.Fs.make_dir_all("/models")?
+        assert worker_polls().startup.is_empty()
+        std.sys.write_text("/bin/core", "")?
+        assert worker_polls().startup.contains("GGUF")
+        std.sys.Fs.write("/models/a.gguf", chat_fixture("llama"))?
+        std.sys.write_text("/state.json", STATE_JSON)?
+        assert worker_polls().endpoint == PUBLISHED
+        std.sys.Fs.remove("/state.json")?
+        http.ClientStubCtrl.on(.Get, .Url("$PUBLISHED/health"), 200, HEALTH_JSON)
+        let live = worker_polls(.Local, "")
+        assert live.connected && live.endpoint == PUBLISHED
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/health", 503, "")
+        http.ClientStubCtrl.on_get("/v1/models", 401, "")
+        assert worker_polls().startup.is_empty()
+        http.ClientStubCtrl.clear_routes()
+        offline_core()
+        assert worker_polls(.Remote).startup.is_empty()
+        assert calls.starts.load(.Relaxed) == 0
+        let s = worker_polls()
+        assert !s.connected && s.startup.contains("Starting")
+        assert calls.starts.load(.Relaxed) == 1 && calls.stops.load(.Relaxed) == 1
+    }
+}
+
+test "external state blocks launch without directing a local client off loopback" {
+    let calls = Calls {}
+    provide { std.sys.MemFs, PlatformMemory, std.sys.Clock.Fixed, BackendProcess.Fake(calls, .Poll),
+        http.Client.Stub(http.ClientStubConfig.empty()) } {
+        offline_core()
+        std.sys.Fs.make_dir_all("/bin")?
+        std.sys.write_text("/bin/core", "")?
+        std.sys.Fs.make_dir_all("/models")?
+        std.sys.Fs.write("/models/a.gguf", chat_fixture("llama"))?
+        std.sys.write_text("/state.json", STATE_JSON.replace("127.0.0.1", "remote.test"))?
+        let s = worker_polls()
+        assert !s.connected && calls.starts.load(.Relaxed) == 0
+        for req in http.ClientStubCtrl.requests() { assert !req.url.contains("remote.test") }
+    }
+}
+
+test "a manual change or window close revokes a queued launch" {
+    let io = transport()
+    defer release_transport(move io)
+    let s = Console { state_file: .Some("/state.json") }
+    dispatch(mut s, .Endpoint(PUBLISHED), io, 1)
+    assert io.autostart.load(.Acquire) == 1
+    dispatch(mut s, .Poll, io, 2)
+    assert io.autostart.load(.Acquire) == 0
+    dispatch(mut s, .Endpoint(DEFAULT_ENDPOINT), io, 3)
+    dispatch(mut s, .Poll, io, 4)
+    assert io.autostart.load(.Acquire) == 0
+    let fresh = transport()
+    defer release_transport(move fresh)
+    shutdown(fresh)
+    assert fresh.autostart.load(.Acquire) == 0
+}
+
+// The reference model counts seconds and live children. The implementation
+// uses monotonic deadlines and gets its process outcomes from the fake layer.
+@derive(Copy, Eq, Hash)
+priv struct Lifecycle {
+    starts: u64 = 0,
+    live: u64 = 0,
+    delay: u64 = 0,
+    closed: bool = false,
+}
+
+@derive(Copy)
+priv struct LifecycleModel {}
+
+impl verify.Named<ProcessEvent> for LifecycleModel {
+    fn action_name(_m: Self, a: ProcessEvent) -> str { "$a" }
+}
+
+impl verify.Model<Lifecycle, ProcessEvent> for LifecycleModel {
+    fn init(_m: Self, mut out: Vec<Lifecycle>) { out.push(Lifecycle {}) }
+
+    fn actions(_m: Self, s: Lifecycle, mut out: Vec<ProcessEvent>) {
+        out.push(.Shutdown)
+        if s.closed { return }
+        out.append_copy([.Poll, .Fail, .Busy, .Healthy, .Published, .Own, .Switch])
+        if s.live == 1 { out.push(.Exit) }
+        if s.delay != 0 { out.push(.Tick) }
+    }
+
+    fn step(_m: Self, s: Lifecycle, a: ProcessEvent) -> Option<Lifecycle> {
+        let next = s
+        match a {
+            .Shutdown => { next.live = 0; next.closed = true }
+            .Switch | .Published => next.live = 0
+            .Tick => next.delay -= 1
+            .Healthy | .Own | .Busy => ()
+            .Poll | .Fail | .Exit => {
+                if a != .Exit {
+                    if s.starts >= 4 || s.live != 0 || s.delay != 0 { return .Some(s) }
+                    next.starts += 1
+                }
+                if a == .Poll { next.live = 1 }
+                else {
+                    next.live = 0
+                    next.delay = match next.starts { 1 => 2, 2 => 4, 3 => 8, _ => 0 }
+                }
+            }
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: Lifecycle, mut broken: Vec<verify.FailureId>) {
+        if s.live > 1 || s.starts > 4 || (s.closed && s.live != 0) {
+            broken.push(verify.FailureId.in_suite("backend", "ownership", .Custom("unsafe child count")))
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Fault { None, Duplicate, IgnoreState, NoDelay, Uncapped, Leak }
+
+priv struct BackendSession {
+    fault: Fault = .None,
+    backend: Backend = Backend { binary: "/bin/core" },
+    now: u64 = 0,
+    observed: Lifecycle = Lifecycle {},
+}
+
+impl verify.Sut<Lifecycle, ProcessEvent> for BackendSession {
+    fn reset(mut sut: Self) { sut.backend = Backend { binary: "/bin/core" }; sut.now = 0; sut.observed = Lifecycle {} }
+
+    fn apply(mut sut: Self, a: ProcessEvent) fails { verify.Refused } {
+        let calls = Calls {}
+        provide { BackendProcess.Fake(calls, a) } {
+            if a == .Shutdown {
+                if sut.fault != .Leak { stop_backend(mut sut.backend) }
+                sut.observed.closed = true
+            } else if a == .Tick {
+                sut.now += 1_000_000_000
+            } else {
+                let server = Server {}
+                if a == .Own || (a == .Published && sut.fault != .IgnoreState) {
+                    server.instance = .Some(ServerInstance { pid: if a == .Own { 100 } else { 200 }, started_unix_s: 1 })
+                }
+                if a == .Poll {
+                    if sut.fault == .Duplicate { sut.backend.child = .None }
+                    if sut.fault == .NoDelay { sut.backend.retry_at = 0 }
+                    if sut.fault == .Uncapped && sut.backend.attempts == 4 { sut.backend.attempts = 3 }
+                }
+                let _ = manage_backend(mut sut.backend, sut.now, a != .Switch, server,
+                    a == .Healthy, "/models/a.gguf")
+            }
+        }
+        let starts = calls.starts.load(.Relaxed)
+        sut.observed.starts += starts
+        if a != .Fail { sut.observed.live += starts }
+        let gone = calls.stops.load(.Relaxed) + calls.reaped.load(.Relaxed)
+        if gone > sut.observed.live { fail verify.Refused {} }
+        sut.observed.live -= gone
+        sut.observed.delay = sut.backend.retry_at.saturating_sub(sut.now) / 1_000_000_000
+    }
+
+    fn observe(sut: Self) -> Lifecycle { sut.observed }
+}
+
+test "verify managed Core ownership, discovery, restart limits and cleanup" {
+    let spec = verify.spec<LifecycleModel, Lifecycle, ProcessEvent>(LifecycleModel {})
+    let space = spec.explore(.{ deadlock: true })
+    let session = BackendSession {}
+    spec.conform(space, mut session, .{})
+    assert space.states_len() == 42 && space.generated_edges() == 221
+    for fault in [Fault.Duplicate, .IgnoreState, .NoDelay, .Uncapped, .Leak] {
+        let mutant = BackendSession { fault }
+        let proof = spec.try_conform(space, mut mutant, .{})
+        verify.breaks("$fault", proof, kind: .Some(.ConformDrift)).assert_caught()
+    }
+}

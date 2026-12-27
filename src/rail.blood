@@ -242,6 +242,8 @@ priv fn inspector(s: Console, mut v: ui.View<Msg>, width: f32, single: bool) {
                 mono(mut v, "ttft", "TTFT $delay", 12.0, SECONDARY)
             }
             if !s.touch { plot(mut v, s.rates, inner) }
+            let backend = backend_badge(s)
+            if s.connected && !backend.is_empty() { kv_row(mut v, "backend", "Backend", backend, INK) }
             if s.health is .Some(h) {
                 if h.kv_tokens is .Some(tokens) { kv_row(mut v, "kv", "KV tokens", "$tokens", INK) }
                 kv_row(mut v, "prefix", "Prefix KV", "${h.prefix_hits} hits · ${h.reused_tokens} tok", INK)

@@ -4,7 +4,7 @@ HexEngine Studio is a native Blood chat client for HexEngine Core. Studio handle
 
 ## Connect to Core
 
-Start Core with `hexnpu serve` and run `./hexengine_studio`. On desktop, Studio checks `state.json` on each background poll, so it can find Core even if you start Studio first. It uses the published `base_url` and model hint. The live server confirms availability and takes precedence for model selection.
+Open Studio with a bundled Core or run `hexnpu serve --model /path/to/chat.gguf` separately. On desktop, Studio checks `state.json` on each background poll. It uses the published `base_url`, model and backend hints. The live server confirms availability and takes precedence for model selection.
 
 Studio uses the first nonempty environment variable in this list to locate the file.
 
@@ -33,6 +33,27 @@ To switch servers manually, open **Telemetry → Server**, edit the URL and pres
 | `POST /v1/models/load` | Send the selected model ID as `{"model":"…"}`. |
 | `POST /v1/chat/completions` | Send conversation messages and consume SSE deltas through `[DONE]` or one buffered JSON reply. |
 
+## Automatic local Core
+
+On Windows and Linux, place `hexnpu.exe` or `hexnpu` beside the Studio executable or set `HEXENGINE_BIN` to its file path. Set `HEXENGINE_NO_AUTOSTART=1` to keep discovery and manage Core yourself. Remote mode, a nonempty `HEXENGINE_URL` or `HEXENGINE_PORT`, and switching to another URL in Studio also disable automatic launch.
+
+Studio leaves an advertised server alone, even while it is unresponsive. With no record, it checks port 8080 and looks for a healthy Core on Core's default port 8089 before launching. A stale record can therefore prevent startup. Use `hexnpu status` to inspect it. The worker starts a private child only when the endpoint is offline and it finds a compatible model.
+
+```sh
+hexnpu serve --host 127.0.0.1 --port 8080 --backend auto --model "/path/to/chat.gguf"
+```
+
+Studio checks `HEXENGINE_MODELS_DIR` first. It then searches these directories in order.
+
+| Platform | Model directories |
+| --- | --- |
+| Windows | `%LOCALAPPDATA%\hexengine\models`, `%USERPROFILE%\.local\share\hex\models`, `%USERPROFILE%\models` |
+| Linux | `$HOME/.local/share/hex/models`, `$HOME/hexagon/models`, `$HOME/models` |
+
+Within a directory, the first eligible filename in sorted order wins. Studio checks the first 64 KiB for dense Llama, Qwen2 or Qwen3 chat metadata. The current Core sends files over 5,600,000,000 bytes to one-shot GPU generation in auto mode, so Studio skips those for automatic serving. A compatible NPU setup is still required. The server's catalog controls later model switches.
+
+After a launch error or child exit, Studio can retry after 2, 4 and 8 seconds. It shows startup failures in the chat window and continues polling after the third retry. Closing Studio or switching servers stops only its own child, using SIGTERM on Linux or Ctrl+C in the child's private console on Windows.
+
 ## Build on Linux
 
 Use Blood **0.0.25**, Clang 19 or later with C23 support, a Vulkan driver, and development files for Wayland, xkbcommon, XCB, XCB RandR, HarfBuzz, Fontconfig and FreeType. The SDK helper uses curl, sha256sum and unzip to install verified wgpu-native 29.0.1.1 headers and a static library under `.blood/wgpu/` on ARM64 or x86-64. Keep Blood's package and workspace caches outside the checkout. Remove the old project-local `XDG_CACHE_HOME` setting if you used it with an earlier version.
@@ -55,6 +76,21 @@ Blood 0.0.25 reads the desktop library list from `pkg/ui`'s assembly-free `.bloo
 
 `blood test` includes randomized SSE and UTF-8 checks and replays server switches against an in-memory state file. To run the suite with sanitizers, use `blood test --asan` and `blood test --ubsan` separately. UBSan covers native C code.
 
+## Cross-build for Windows 11 ARM64
+
+On Linux ARM64, use Blood 0.0.25, Clang and Zig 0.17.1. The wrapper uses Zig's matching Clang and LLD for ThinLTO with MinGW headers and the Windows UCRT. The Windows renderer uses D3D12.
+
+```sh
+export TMPDIR="$PWD/.blood/tmp"
+mkdir -p "$TMPDIR"
+blood pkg fetch
+BLOOD_CC="$PWD/tools/clang-windows-arm64" blood build --target windows-arm64 --release --opt 3 --lto thin -o .blood/hexengine_studio.exe
+file .blood/hexengine_studio.exe
+llvm-readobj --coff-imports .blood/hexengine_studio.exe
+```
+
+Follow the [MSIX packaging guide](packaging/msix/README.md) to stage Studio, Core, the CLI skill and visual assets on Windows. The manifest includes a Partner Center identity placeholder and the `hexnpu.exe` execution alias.
+
 ## Build and run on Android
 
 Studio uses the native `ui.android` Vulkan host on ARM64 tablets running Android 11 or later. Use Blood **0.0.25**, JDK 17 or later, jq, zip, Android SDK platform 36, Build Tools 35.0.0, Platform Tools and NDK r28c. Set `ANDROID_HOME` to the SDK and `ANDROID_NDK_HOME` to the NDK. Put `blood` and `adb` on your path.
@@ -74,11 +110,11 @@ The build script compiles the locked Blood host, checks its C interface, package
 
 ## Platform support
 
-The shared `pkg/ui` views use `ui.app.Runner` on desktop. The polling worker asks `TelemetrySource` for fresh readings. Local Linux reports HVX/HMX, CPU and GPU temperatures, DDR and GPU clocks and RAM when available. A dash indicates a missing reading. Server health and chat metrics remain independent of local sensors.
+The shared `pkg/ui` views use `ui.app.Runner` on desktop. The polling worker asks `TelemetrySource` for fresh readings. Local Linux reports HVX/HMX, CPU and GPU temperatures, DDR and GPU clocks and RAM when available. Windows reports physical RAM through `GlobalMemoryStatusEx` and uses Segoe UI for Arabic text. Telemetry shows the active backend when available. A dash indicates a missing reading. Server health and chat metrics remain independent of local sensors.
 
 | Target | Status |
 | --- | --- |
 | Linux ARM64 | Native Wayland launch and Vulkan rendering verified with Blood 0.0.25. Live sensors verified on 24 December 2026. |
-| Windows ARM64 | LLVM IR generated and a ThinLTO executable cross-linked with a Clang wrapper for Zig's MinGW headers. Execution on Windows remains unverified. |
+| Windows ARM64 | PE32+ GUI executable cross-linked with ThinLTO and D3D12. Windows device testing and Store certification remain pending. |
 | Windows x64 | LLVM IR generated. Native linking and execution remain unverified. |
 | Android ARM64 | Debug APK built, signed and verified with Blood 0.0.25. NativeActivity and `ui.android.Surface<Msg>` share the desktop views and HTTP/SSE workers. Always remote, with the server catalog and no local sensors. |

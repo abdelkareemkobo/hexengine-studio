@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Blood emits MSVC-flavored LLVM IR. Use Zig's matching Clang and LLD for
+# both halves of ThinLTO, with MinGW headers and the ARM64 UCRT for C.
+set -euo pipefail
+unset LINK
+if [[ ${1-} == --version ]]; then exec zig clang "$@"; fi
+case " $* " in
+    *" --target=aarch64-pc-windows-msvc "*) ;;
+    *) exec clang "$@" ;;
+esac
+
+mode=${1-}
+args=()
+case $mode in
+    @*) args+=(-O3) ;; # Blood supplies object and resource paths in a response file.
+    -E|-c)
+        if [[ ${!#} != *.c ]]; then exec zig clang "$@"; fi
+        # The Windows SDK declares these intrinsics in both intrin.h and winnt.h.
+        args+=(-fms-extensions
+            -D__INTRINSIC_DEFINED_{_interlockedbittestand{reset,complement},InterlockedBitTestAnd{Set,Reset,Complement}}{,64})
+        ;;
+    *) exec zig clang "$@" ;;
+esac
+
+# Only the final LLD invocation needs MSVC options that zig cc cannot parse.
+link=()
+while (( $# )); do
+    case $1 in
+        --target=*|--|-fms-runtime-lib=dll|-mno-incremental-linker-compatible|-fuse-ld=lld) ;;
+        -MD) args+=(-MMD) ;; # Keep system headers out of Blood's package cache.
+        -flto=thin) if [[ $mode == -c ]]; then args+=("$1"); fi ;;
+        -march=armv8-a+lse+crypto) args+=(-mcpu=generic+lse+crypto) ;;
+        -Wl,/DEBUG:NONE) args+=(-s) ;;
+        -Wl,/mllvm:*) link+=("${1#-Wl,}") ;;
+        -Wl,/STACK:*) args+=("-Wl,--stack,${1#*:}") ;;
+        -Wl,/SUBSYSTEM:WINDOWS) args+=(-Wl,--subsystem,windows) ;;
+        -Wl,/ENTRY:mainCRTStartup) ;; # MinGW selects the GUI startup shim.
+        -Wl,/OPT:REF) args+=(-Wl,--gc-sections) ;;
+        -Wl,/Brepro|-Wl,/OPT:SAFEICF|-Wl,/MANIFEST:NO|-Wl,/NODEFAULTLIB:libcmt) ;;
+        -lsynchronization) args+=(-lapi-ms-win-core-synch-l1-2-0) ;;
+        -llegacy_stdio_definitions|-lmsvcrt|-lucrt|-lvcruntime) ;;
+        -Xlinker)
+            if (( $# < 2 )) || [[ -z $2 ]]; then
+                echo 'clang-windows-arm64: missing argument after -Xlinker' >&2
+                exit 2
+            fi
+            shift
+            case $1 in
+                /IMPLIB:*) args+=("-Wl,--out-implib,${1#/IMPLIB:}") ;;
+                *) link+=("$1") ;;
+            esac
+            ;;
+        *) args+=("$1") ;;
+    esac
+    shift
+done
+if [[ $mode == @* ]] && (( ${#link[@]} )); then
+    printf -v options '"%s" ' "${link[@]}"
+    export LINK="${options% }"
+fi
+exec zig cc -target aarch64-windows-gnu "${args[@]}"

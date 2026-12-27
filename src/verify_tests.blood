@@ -126,7 +126,7 @@ impl verify.Model<Route, ServerAction> for Discovery {
 priv struct Session { state: Console = Console {}, accept_late: bool = false }
 
 impl verify.Sut<Route, ServerAction> for Session {
-    fn reset(mut sut: Self) { sut.state = Console { state_file: "/state.json" } }
+    fn reset(mut sut: Self) { sut.state = Console { state_file: .Some("/state.json") } }
 
     fn apply(mut sut: Self, a: ServerAction) fails { verify.Refused } {
         match a {
@@ -168,7 +168,7 @@ impl verify.Sut<Route, ServerAction> for Session {
 
     fn observe(sut: Self) -> Route {
         Route {
-            endpoint: sut.state.endpoint.clone(), manual: sut.state.state_file.is_empty(),
+            endpoint: sut.state.endpoint.clone(), manual: sut.state.state_file.is_none(),
             pid: if sut.state.instance is .Some(instance) { instance.pid } else { 0 },
             model: sut.state.active_model_id.clone(),
             turns: sut.state.turns.len(), history_start: sut.state.history_start,
@@ -181,6 +181,7 @@ test "manual pins survive late discovery and isolate conversation history" {
     let space = spec.explore(.{ deadlock: true })
     let session = Session {}
     spec.conform(space, mut session, .{})
+    assert space.states_len() == 59 && space.generated_edges() == 412
     let mutant = Session { accept_late: true }
     let proof = spec.try_conform(space, mut mutant, .{})
     verify.breaks("accept late fallback", proof, op: .Some("ServerAction.Missing"), kind: .Some(.ConformDrift)).assert_caught()

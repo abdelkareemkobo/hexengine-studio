@@ -34,7 +34,7 @@ priv fn startup_console(mode: ServerMode = .Local) -> Console needs { std.sys.En
     if configured is .Some(endpoint) {
         return Console { mode, endpoint_draft: endpoint.clone(), endpoint, checking: true }
     }
-    Console { mode, state_file: state_file_path(), checking: true }
+    Console { mode, state_file: .Some(state_file_path()), checking: true }
 }
 
 priv enum PollTarget {
@@ -43,8 +43,8 @@ priv enum PollTarget {
 }
 
 priv fn poll_target(s: Console) -> PollTarget {
-    if s.state_file.is_empty() { .Fixed(s.endpoint.clone()) }
-    else { .StateFile { path: s.state_file.clone(), mode: s.mode } }
+    if s.state_file is .Some(path) { .StateFile { path: path.clone(), mode: s.mode } }
+    else { .Fixed(s.endpoint.clone()) }
 }
 
 @derive(Copy, Eq)
@@ -55,16 +55,19 @@ priv struct Server {
     fixed: bool = false,
     instance: Option<ServerInstance> = .None,
     model: str = "",
+    backend: str = "",
+    startup: str = "",
 }
 
 priv fn read_server_state(path: str, mode: ServerMode) -> Option<Server> needs { std.sys.Fs } {
+    if path.is_empty() { return .None }
     let bytes = (try std.sys.Fs.read_regular_bounded_nofollow(path, 1_048_576)).ok()?
     let record = (try std.json.decode_bytes<ServerStateRecord>(bytes)).ok()?
     if record.schema_version != 1 { return .None }
     // A wildcard bind address has a connectable loopback base_url.
     let endpoint = server_endpoint(record.base_url, mode)?
     let instance = ServerInstance { pid: record.pid, started_unix_s: record.started_unix_s }
-    .Some(Server { endpoint, instance: .Some(instance), model: record.model.trim() })
+    .Some(Server { endpoint, instance: .Some(instance), model: record.model.trim(), backend: record.backend.trim() })
 }
 
 priv fn resolve_server(move target: PollTarget) -> Server needs { std.sys.Fs } {

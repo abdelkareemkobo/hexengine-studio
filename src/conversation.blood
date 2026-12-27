@@ -15,7 +15,9 @@ priv fn seconds_text(t: Turn) -> str {
 
 // The Linux host shapes each text run in one direction. Give Arabic its
 // own font and keep embedded identifiers and JSON punctuation in LTR runs.
-priv const ARABIC_FONT: str = "Noto Sans Arabic UI"
+priv fn arabic_font(os: std.os.Os) -> str {
+    if os is .Windows { "Segoe UI" } else { "Noto Sans Arabic UI" }
+}
 
 priv fn arabic(c: u32) -> bool { c >= 0x0600 && c <= 0x06ff }
 

@@ -200,6 +200,9 @@ priv fn server_banner(s: Console, mut v: ui.View<Msg>, width: f32) {
             } else if s.mode == .Remote {
                 label(mut v, "offline", "Remote server offline", 12.5, ui.FACE_MEDIUM, INK)
                 label(mut v, "help", if s.touch { "Check the URL in Server." } else { "Check the URL in Telemetry." }, 12.5, ui.FACE_REGULAR, SECONDARY)
+            } else if !s.startup.is_empty() {
+                let text = v.style(ui.Style { color: .Some(color(INK)), font: ui.Font.sized(12.5, ui.FACE_MEDIUM) })
+                v.text_box("startup", s.startup, .Fill, .Hug, text)
             } else if width < 490.0 {
                 label(mut v, "offline", "Server offline (${s.endpoint})", 12.5, ui.FACE_MEDIUM, INK)
                 label(mut v, "help", "Run hexnpu serve", 12.5, ui.FACE_REGULAR, SECONDARY)

@@ -77,6 +77,8 @@ priv fn change_server(mut s: Console, endpoint: str, instance: Option<ServerInst
     s.no_chat = false
     s.has_catalog = false
     s.health = .None
+    s.backend = ""
+    s.startup = ""
     s.models.clear()
     s.events.clear()
     s.polling = false
@@ -86,7 +88,7 @@ priv fn change_server(mut s: Console, endpoint: str, instance: Option<ServerInst
 
 priv fn accept_server(mut s: Console, server: Server) -> bool {
     // A late state-file fallback can have the same URL as the new manual target.
-    if s.state_file.is_empty() { return server.fixed && server.endpoint == s.endpoint }
+    if s.state_file.is_none() { return server.fixed && server.endpoint == s.endpoint }
     if server.endpoint != s.endpoint || server.instance != s.instance {
         if s.busy || s.switching {
             // Finish the current request, but the port may already have a new owner.
@@ -106,7 +108,7 @@ priv fn poll_now(mut s: Console) {
         return
     }
     if endpoint != s.endpoint {
-        s.state_file = ""
+        s.state_file = .None
         change_server(mut s, endpoint, .None)
     }
     s.endpoint_draft = move endpoint
@@ -239,6 +241,7 @@ priv struct Transport {
     polls: std.sync.Channel<PollTarget>,
     events: std.sync.Channel<Update>,
     current: Atomic<u64>,
+    autostart: Atomic<u64>,
 }
 
 priv fn transport() -> Transport {
@@ -247,10 +250,12 @@ priv fn transport() -> Transport {
         polls: std.sync.Channel.new<PollTarget>(1),
         events: std.sync.Channel.new<Update>(128),
         current: Atomic.new<u64>(0),
+        autostart: Atomic.new<u64>(1),
     }
 }
 
 priv fn shutdown(io: Transport) {
+    io.autostart.store(0, .Release)
     io.current.store(std.u64.MAX, .Release)
     io.work.close()
     io.polls.close()
@@ -280,7 +285,10 @@ priv fn pump(mut s: Console, io: Transport, now: u64) -> bool {
 }
 
 priv fn dispatch(mut s: Console, move msg: Msg, io: Transport, now: u64) {
+    let discovering = s.state_file.is_some()
     let job = on(mut s, move msg, now)
+    // Revoke permission even for a discovery poll already in flight.
+    if discovering && s.state_file.is_none() { io.autostart.store(0, .Release) }
     io.current.store(s.epoch, .Release)
     if move job is .Some(next) {
         if io.work.try_send(move next).is_err() {
@@ -294,7 +302,7 @@ priv fn desktop(io: Transport, mode: ServerMode) -> u8
     needs { ui.WindowHost, std.sys.Clock, std.sys.Env } {
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
-    r.font(ui.FACE_USER, ARABIC_FONT)
+    r.font(ui.FACE_USER, arabic_font(std.os.target()))
     let s = startup_console(mode)
     let moving = false
     loop {
@@ -334,13 +342,15 @@ priv fn client_config() -> http.ClientReactorConfig {
 
 pub fn main() -> u8 {
     let config = client_config()
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(config), ui.WindowHost } {
+    provide { std.sys.Host, PlatformMemory, NativeProcess, std.tasks.PoolTasks,
+        http.DnsLookup, http.Client.Reactor(config), ui.WindowHost } {
         let io = transport()
         defer release_transport(move io)
         let mode = server_mode()
         let dirs = if mode == .Local { model_dirs() } else { [] }
+        let binary = backend_binary(mode)
         scope {
-            let reader = fork { watch_server(io.polls, io.events, mode, dirs) }
+            let reader = fork { provide { BackendProcess.Live } { watch_server(io, mode, dirs, binary) } }
             let writer = fork { worker(io.work, io.events, io.current) }
             let code = desktop(io, mode)
             shutdown(io)

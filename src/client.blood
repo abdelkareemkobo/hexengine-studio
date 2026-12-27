@@ -193,26 +193,73 @@ priv fn complete(req: Request, events: std.sync.Channel<Update>, current: std.sy
     }
 }
 
-priv fn watch_server(polls: std.sync.Channel<PollTarget>, events: std.sync.Channel<Update>, mode: ServerMode, dirs: Vec<str>)
-    needs { std.sys.Fs, http.Client } {
-    match mode {
-        .Local => provide { TelemetrySource.Platform } { monitor(polls, events, dirs) }
-        .Remote => provide { TelemetrySource.Unavailable } { monitor(polls, events, []) }
+priv fn watch_server(io: Transport, mode: ServerMode, dirs: Vec<str>, binary: str)
+    needs { std.sys.Fs, http.Client, PlatformMemory, BackendProcess, std.sys.Clock } {
+    if mode == .Remote {
+        provide { TelemetrySource.Unavailable } { monitor(io.polls, io.events, []) }
+        return
+    }
+    let backend = Backend { binary: binary.clone() }
+    defer stop_backend(mut backend)
+    provide { TelemetrySource.Platform } {
+        poll_loop(io.polls, io.events, dirs, !binary.is_empty()) { mut server, offline, models, path =>
+            let now = std.sys.Clock.now()
+            let enabled = !binary.is_empty() && !server.fixed && io.autostart.load(.Acquire) != 0
+            let model = ""
+            let missing_model = false
+            if enabled && offline && server.instance.is_none() && backend.child.is_none() &&
+                now >= backend.retry_at && backend.attempts < MAX_STARTS &&
+                (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(binary))) is .Ok(st) && st.kind == .File {
+                model = launch_model(dirs, models)
+                missing_model = model.is_empty()
+                // Recheck after file I/O. Even an advertised non-loopback origin
+                // prevents launch. Local mode never connects to that origin.
+                if read_server_state(path, .Remote).is_some() { enabled = false }
+            }
+            if io.autostart.load(.Acquire) == 0 { enabled = false }
+            server.startup = if enabled && missing_model { "Add a compatible chat GGUF to start Core." }
+                else { manage_backend(mut backend, now, enabled, server, !offline, model) }
+        }
     }
 }
 
+// Remote and Android workers have no process capability.
 priv fn monitor(polls: std.sync.Channel<PollTarget>, events: std.sync.Channel<Update>, dirs: Vec<str>)
+    needs { TelemetrySource, std.sys.Fs, http.Client } {
+    poll_loop(polls, events, dirs, false) { _server, _offline, _models, _path => () }
+}
+
+priv fn poll_loop(polls: std.sync.Channel<PollTarget>, events: std.sync.Channel<Update>, dirs: Vec<str>,
+    automatic: bool, after: (mut Server, bool, Vec<DiskModelCard>, str) -> ())
     needs { TelemetrySource, std.sys.Fs, http.Client } {
     while (try polls.recv()) is .Ok(target) {
         if events.send(.Sample(TelemetrySource.sample())).is_err() { break }
+        let path = if target is .StateFile { path, .. } { path.clone() } else { "" }
         let server = resolve_server(move target)
-        let value = health_check(server.endpoint) ?? .None
-        let catalog = list_models(server.endpoint) ?? .None
-        let has_catalog = catalog.is_some()
-        let models = match move catalog {
-            .Some(cards) => move cards
+        let health = try health_check(server.endpoint)
+        let catalog = try list_models(server.endpoint)
+        // HTTP errors, including a protected or busy server, are not evidence of a free port.
+        let offline = health is .Err(.Request { kind: .Connect(_), .. }) &&
+            catalog is .Err(.Request { kind: .Connect(_), .. })
+        let value = health.ok() ?? .None
+        let cards = catalog.ok() ?? .None
+        // Core's own default port differs from Studio's. A healthy unadvertised
+        // server wins over auto-start, just like a published one.
+        if automatic && offline && !server.fixed && server.instance.is_none() {
+            let fallback = "http://127.0.0.1:8089"
+            if (health_check(fallback) ?? .None) is .Some(live) {
+                server.endpoint = fallback
+                value = .Some(move live)
+                cards = list_models(server.endpoint) ?? .None
+                offline = false
+            }
+        }
+        let has_catalog = cards.is_some()
+        let models = match move cards {
+            .Some(items) => move items
             .None => if value.is_none() { local_models(dirs) } else { [] }
         }
+        after(mut server, offline, models, path)
         if events.send(.Status { server, value, models, has_catalog }).is_err() { break }
     }
 }

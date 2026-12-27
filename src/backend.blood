@@ -1,0 +1,159 @@
+namespace studio
+
+// Only the polling worker owns this handle. A PID in state.json is never a handle.
+@repr(C)
+@derive(Copy)
+priv struct Child {
+    pid: u64 = 0,
+    process: u64 = 0,
+    guard: u64 = 0,
+}
+
+@derive(Copy)
+priv enum Launch { Started(Child), Busy, Failed }
+
+priv service BackendProcess {
+    fn start(binary: str, model: str) -> Launch;
+    fn exited(child: Child) -> bool;
+    fn stop(child: Child);
+}
+
+priv shareable extern service NativeProcess {
+    fn start(binary: std.ffi.CStr, model: std.ffi.CStr, mut child: Child) -> i32 = "studio_spawn";
+    fn exited(child: Child) -> bool = "studio_exited";
+    fn stop(child: Child) = "studio_stop";
+}
+
+pub layer BackendProcess.Live: BackendProcess needs { NativeProcess } {
+    fn start(binary: str, model: str) -> Launch {
+        provide { std.mem.Arena } {
+            let exe = std.ffi.CStr.from_str(binary) catch { std.Malformed { .. } => return .Failed }
+            let path = std.ffi.CStr.from_str(model) catch { std.Malformed { .. } => return .Failed }
+            let child = Child {}
+            match NativeProcess.start(exe, path, mut child) {
+                1 => .Started(child)
+                0 => .Busy
+                _ => .Failed
+            }
+        }
+    }
+
+    fn exited(child: Child) -> bool { NativeProcess.exited(child) }
+    fn stop(child: Child) { NativeProcess.stop(child) }
+}
+
+priv fn sibling_binary(executable: str, os: std.os.Os) -> str {
+    let flavor: std.path.PathFlavor = if os is .Windows { .Windows } else { .Posix }
+    let parent = std.path.parent_in(flavor, executable) catch { NotFound {} => return "" }
+    if parent.is_empty() { return "" }
+    std.path.join_in(flavor, parent, if os is .Windows { "hexnpu.exe" } else { "hexnpu" })
+}
+
+priv fn autostart_enabled(mode: ServerMode) -> bool needs { std.sys.Env } {
+    mode == .Local && (std.os.target() is .Windows | .Linux) &&
+        std.sys.Env.var_non_empty("HEXENGINE_URL").is_none() &&
+        std.sys.Env.var_non_empty("HEXENGINE_PORT").is_none() &&
+        std.sys.Env.var("HEXENGINE_NO_AUTOSTART") != .Some("1")
+}
+
+priv fn backend_binary(mode: ServerMode) -> str needs { std.sys.Env, std.sys.Process } {
+    if !autostart_enabled(mode) { return "" }
+    if std.sys.Env.var_non_empty("HEXENGINE_BIN") is .Some(path) { return path }
+    sibling_binary(std.sys.Process.self_path() ?? "", std.os.target())
+}
+
+// Core's auto policy sends larger models to one-shot GPU generation. Only
+// its dense chat GGUF path reaches the HTTP server. Inspect at most 64 KiB.
+priv fn chat_header(header: [u8], size: u64) -> bool {
+    let info = gguf.inspect(header, size)
+    if info.tensor_count == 0 || !(info.is_ok() || (info.status == .NeedMoreBytes && header.len() < size)) {
+        return false
+    }
+    let arch = gguf.get_str(header, "general.architecture") ?? ""
+    if !(arch is "llama" | "qwen2" | "qwen3") || (gguf.get_u32(header, "$arch.block_count") ?? 0) == 0 {
+        return false
+    }
+    if info.name is .Some(name) && !chat_model(DiskModelCard { id: name.to_str(header) ?? "" }) { return false }
+    let .Some(tokens) = gguf.get_array_info(header, "tokenizer.ggml.tokens") else { return false }
+    tokens.elem_type == .String && tokens.count > 0 && tokens.count <= size.saturating_sub(tokens.data_offset) / 8
+}
+
+priv fn can_serve(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+    if stat.kind != .File || stat.len == 0 || stat.len > 5_600_000_000 { return false }
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let limit = std.num.min(stat.len, 65536)
+    let header = std.bytes.Bytes.with_capacity(limit)
+    std.sys.Fs.read_at(fd, 0, limit, mut header)? == limit && chat_header(header, stat.len)
+}
+
+priv fn launch_model(dirs: Vec<str>, cards: Vec<DiskModelCard>) -> str needs { std.sys.Fs } {
+    for dir in dirs {
+        for card in cards {
+            // Only sorted local directory entries can supply a launch operand.
+            if card.owned_by != "disk" || !chat_model(card) { continue }
+            let path = std.path.join(dir, card.id)
+            if can_serve(path) ?? false { return path }
+        }
+    }
+    ""
+}
+
+priv struct Backend {
+    binary: str,
+    child: Option<Child> = .None,
+    attempts: u64 = 0,
+    retry_at: u64 = 0,
+}
+
+priv const MAX_STARTS: u64 = 4
+
+priv fn stop_backend(mut b: Backend) needs { BackendProcess } {
+    if std.mem.take(mut b.child) is .Some(child) { BackendProcess.stop(child) }
+}
+
+priv fn backoff(mut b: Backend, now: u64) {
+    if b.attempts >= MAX_STARTS { b.retry_at = 0; return }
+    let seconds: u64 = 1 << b.attempts
+    b.retry_at = now.saturating_add(seconds * 1_000_000_000)
+}
+
+// Backoff starts when the launch fails or the child exits, even if warmup
+// took a long time. Health flaps never reset the per-session restart cap.
+priv fn manage_backend(mut b: Backend, now: u64, enabled: bool, server: Server, online: bool,
+    model: str) -> str needs { BackendProcess } {
+    if !enabled || server.fixed || server.endpoint != DEFAULT_ENDPOINT {
+        stop_backend(mut b)
+        return ""
+    }
+    if b.child is .Some(child) {
+        if BackendProcess.exited(child) {
+            b.child = .None
+            backoff(mut b, now)
+        } else if server.instance is .Some(owner) && owner.pid != child.pid {
+            stop_backend(mut b)
+            return ""
+        } else {
+            return if online { "" } else { "Starting local Core…" }
+        }
+    }
+    if online || server.instance.is_some() { return "" }
+    if b.attempts >= MAX_STARTS { return "Core failed to start. Check the model and run hexnpu serve." }
+    if now < b.retry_at { return "Core stopped. Retrying soon…" }
+    if b.binary.is_empty() || model.is_empty() { return "" }
+    match BackendProcess.start(b.binary, model) {
+        .Started(child) => {
+            b.attempts += 1
+            b.child = .Some(child)
+            "Starting local Core…"
+        }
+        .Busy => "Waiting for local Core…"
+        .Failed => {
+            b.attempts += 1
+            backoff(mut b, now)
+            if b.attempts >= MAX_STARTS { "Core failed to start. Check the binary and model." }
+            else { "Core failed to start. Retrying soon…" }
+        }
+    }
+}

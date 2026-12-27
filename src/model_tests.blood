@@ -259,8 +259,24 @@ test "load failure rolls back, retry targets failed model, committed endpoint ch
     assert s.models.is_empty() && !s.connected
 }
 
+test "Windows uses the profile and local app data while Unix keeps HOME and Arabic shaping" {
+    let windows = model_paths(.Windows, ModelRoots {
+        custom: " D:\\weights ", home: "/ignored", local: r"C:\Local", profile: r"C:\Users\A B",
+    })
+    assert windows == [r"D:\weights", r"C:\Local\hexengine\models",
+        r"C:\Users\A B\.local\share\hex\models", r"C:\Users\A B\models"]
+    assert model_paths(.Windows, ModelRoots { home: "/ignored" }).is_empty()
+    assert model_paths(.Windows, ModelRoots { local: "C:\\Local\\" }) == [r"C:\Local\hexengine\models"]
+    for os in [std.os.Os.Linux, .MacOs] {
+        assert model_paths(os, ModelRoots { custom: "/custom", home: "/u", local: "/unused", profile: "/unused" }) ==
+            ["/custom", "/u/.local/share/hex/models", "/u/hexagon/models", "/u/models"]
+    }
+    assert arabic_font(.Windows) == "Segoe UI"
+    assert arabic_font(.Linux) == "Noto Sans Arabic UI"
+}
+
 test "disk fallback is sorted, selectable offline and sends full IDs" {
-    let env = std.sys.EnvMap.from([("HOME", "/user")])?
+    let env = std.sys.EnvMap.from([("HEXENGINE_MODELS_DIR", "/user/hexagon/models")])?
     provide { std.sys.MemFs, std.sys.Env.Fixed(move env) } {
         let base = "/user/hexagon/models"
         std.sys.Fs.make_dir_all("$base/sub.gguf")?
@@ -554,9 +570,8 @@ test "reject draft, MoE, Q2K, audio and embedding files even with selectable tru
 }
 
 test "local GGUF discovery covers all roots, deduplicates, and keeps only chat models" {
-    let env = std.sys.EnvMap.from([("HOME", "/a"), ("HEXENGINE_MODELS_DIR", "/custom")])?
-    provide { std.sys.MemFs, std.sys.Env.Fixed(move env) } {
-        let dirs: Vec<str> = ["/custom", "/a/.local/share/hex/models", "/a/hexagon/models", "/a/models"]
+    provide { std.sys.MemFs } {
+        let dirs = model_paths(.Linux, ModelRoots { custom: "/custom", home: "/a" })
         for i in 0..dirs.len() {
             let dir = dirs[i]
             std.sys.Fs.make_dir_all(dir)?
@@ -565,7 +580,7 @@ test "local GGUF discovery covers all roots, deduplicates, and keeps only chat m
             std.sys.write_text("$dir/DSpark-$i.gguf", "")?
             std.sys.write_text("$dir/whisper.gguf", "")?
         }
-        let cards = local_models(model_dirs())
+        let cards = local_models(dirs)
         assert cards.len() == 5 && cards[0].id == "chat-0.gguf" && cards[4].id == "model.GGUF"
     }
 }
@@ -775,7 +790,7 @@ test "primary and secondary controls use their designated colors" {
 }
 
 test "live empty catalog stays online and never offers disk weights" {
-    provide { std.sys.MemFs, TelemetrySource.Platform, http.Client.Stub(http.ClientStubConfig.empty()) } {
+    provide { std.sys.MemFs, PlatformMemory, TelemetrySource.Platform, http.Client.Stub(http.ClientStubConfig.empty()) } {
         std.sys.Fs.make_dir_all("/weights")?
         std.sys.write_text("/weights/only-local.gguf", "")?
         http.ClientStubCtrl.on_get("/health", 404, "")

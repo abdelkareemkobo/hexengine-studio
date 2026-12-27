@@ -2,6 +2,7 @@ namespace studio
 
 priv struct Health {
     model: str,
+    backend: str,
     cdsp_active: bool,
     idle_releases: u64,
     idle_resumes: u64,
@@ -20,6 +21,7 @@ priv fn parse_health(body: str) -> Option<Health> {
     if model.is_empty() { return .None }
     .Some(Health {
         model,
+        backend: (root.str_or("backend", "") ?? "").trim(),
         cdsp_active: root.bool_or("cdsp_active", false) ?? false,
         idle_releases: root.u64_or("idle_releases", 0) ?? 0,
         idle_resumes: root.u64_or("idle_resumes", 0) ?? 0,
@@ -237,12 +239,33 @@ priv fn chat_model(card: DiskModelCard) -> bool {
     true
 }
 
+priv struct ModelRoots {
+    custom: str = "",
+    home: str = "",
+    local: str = "",
+    profile: str = "",
+}
+
 priv fn model_dirs() -> Vec<str> needs { std.sys.Env } {
+    model_paths(std.os.target(), ModelRoots {
+        custom: std.sys.Env.var("HEXENGINE_MODELS_DIR") ?? "",
+        home: std.sys.Env.var("HOME") ?? "",
+        local: std.sys.Env.var("LOCALAPPDATA") ?? "",
+        profile: std.sys.Env.var("USERPROFILE") ?? "",
+    })
+}
+
+priv fn model_paths(os: std.os.Os, roots: ModelRoots) -> Vec<str> {
+    let ModelRoots { custom, home, local, profile } = roots
     let dirs: Vec<str> = []
-    let custom = (std.sys.Env.var("HEXENGINE_MODELS_DIR") ?? "").trim()
-    if !custom.is_empty() { dirs.push(move custom) }
-    let home = std.sys.Env.var("HOME") ?? ""
-    if !home.is_empty() {
+    if !custom.trim_view().is_empty() { dirs.push(custom.trim()) }
+    if os is .Windows {
+        if !local.is_empty() { dirs.push(std.path.join_in(.Windows, local, r"hexengine\models")) }
+        if !profile.is_empty() {
+            dirs.push(std.path.join_in(.Windows, profile, r".local\share\hex\models"))
+            dirs.push(std.path.join_in(.Windows, profile, "models"))
+        }
+    } else if !home.is_empty() {
         dirs.push("$home/.local/share/hex/models")
         dirs.push("$home/hexagon/models")
         dirs.push("$home/models")
@@ -290,11 +313,14 @@ priv struct Console {
     history_start: u64 = 0,
     endpoint: str = DEFAULT_ENDPOINT,
     endpoint_draft: str = DEFAULT_ENDPOINT,
-    state_file: str = "",
+    // None pins the URL. Discovery can still probe loopback without a state directory.
+    state_file: Option<str> = .None,
     instance: Option<ServerInstance> = .None,
     no_chat: bool = false,
     has_catalog: bool = false,
     health: Option<Health> = .None,
+    backend: str = "",
+    startup: str = "",
     models: Vec<DiskModelCard> = [],
     connected: bool = false,
     // The highlighted row may be pending. Chat always uses the committed ID.
@@ -357,6 +383,7 @@ priv fn observe(mut s: Console, move result: Option<Health>) {
 }
 
 priv fn backend_badge(s: Console) -> str {
+    if !s.backend.is_empty() { return shorten(std.text.ascii_upper_str(s.backend), 8) }
     for card in s.models {
         if card.id == s.active_model_id {
             return shorten(std.text.ascii_upper_str(card.backend_hint), 6)
@@ -373,8 +400,10 @@ priv fn catalog_id(models: Vec<DiskModelCard>, hint: str) -> str {
 }
 
 priv fn discover(mut s: Console, move health: Option<Health>, move models: Vec<DiskModelCard>, has_catalog: bool,
-    state_model: str = "") {
+    state_model: str = "", state_backend: str = "") {
     s.connected = has_catalog || health.is_some()
+    s.backend = if health is .Some(h) && !h.backend.is_empty() { h.backend.clone() }
+        else if s.connected { state_backend.clone() } else { "" }
     s.has_catalog = has_catalog
     s.models.clear()
     for card in move models {
@@ -596,7 +625,8 @@ priv fn apply_update(mut s: Console, move event: Update) {
     match move event {
         .Status { server, value, models, has_catalog } => {
             if !accept_server(mut s, server) { return }
-            discover(mut s, move value, move models, has_catalog, server.model)
+            s.startup = move server.startup
+            discover(mut s, move value, move models, has_catalog, server.model, server.backend)
         }
         .Sample(sample) => s.sensors = sample
         .Chat { id, reply } => {
@@ -608,6 +638,7 @@ priv fn apply_update(mut s: Console, move event: Update) {
             s.last_poll = 0
             match move result {
                 .Ok(()) => {
+                    s.backend = ""
                     s.active_model_id = s.selected_model.clone()
                     s.manual_model = true
                     s.load_on_send = false

@@ -1,7 +1,7 @@
 namespace studio
 
 test "platform telemetry samples the hottest zones, clocks and RAM afresh" {
-    provide { std.sys.MemFs, TelemetrySource.Platform } {
+    provide { std.sys.MemFs, PlatformMemory, TelemetrySource.Platform } {
         for (kind, raw) in [("nsphvx0", "44000"), ("nsphvx1", "51000"), ("nsphmx0", "55000"),
                 ("cpu-1", "60500"), ("gpu0", "48000")] {
             let zone = "/sys/class/thermal/thermal_zone-$kind"
@@ -22,6 +22,9 @@ test "platform telemetry samples the hottest zones, clocks and RAM afresh" {
             assert first.cpu == .Some(60500) && first.gpu == .Some(48000)
             assert first.ddr_mhz == .Some(3686) && first.gpu_mhz == .Some(310)
             assert first.ram is .Some(m) && m.used == 875 && m.available == 125
+        } else if std.os.target() is .Windows {
+            assert first.ram is .Some(m) && (m.used > 0 || m.available > 0)
+            assert npu(first).is_none() && first.cpu.is_none()
         } else {
             assert first.ram.is_none() && npu(first).is_none() && first.cpu.is_none()
         }
@@ -30,7 +33,41 @@ test "platform telemetry samples the hottest zones, clocks and RAM afresh" {
         std.sys.write_text("/proc/meminfo", "unavailable")?
         let next = TelemetrySource.sample()
         assert npu(next).is_none() && next.cpu.is_none() && next.gpu.is_none()
-        assert next.ddr_mhz.is_none() && next.ram.is_none()
+        assert next.ddr_mhz.is_none()
+        if !(std.os.target() is .Windows) { assert next.ram.is_none() }
+    }
+}
+
+test "platform RAM distinguishes an unavailable sample from fully used memory" {
+    assert ram_sample(Memory { used: 0, available: 0 }).is_none()
+    assert ram_sample(Memory { used: 1024, available: 0 }) is .Some(m) && m.used == 1024
+    if !(std.os.target() is .Windows) {
+        let sample = Memory { used: 1, available: 2 }
+        provide { PlatformMemory } { PlatformMemory.read(mut sample) }
+        assert ram_sample(sample).is_none()
+    }
+}
+
+test "telemetry prefers live backend over state and drops it when offline" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/state.json", STATE_JSON)?
+        let s = Console { state_file: .Some("/state.json"), show_inspector: true }
+        let server = resolve_server(poll_target(s))
+        apply_update(mut s, .Status { server: server.clone(), value: parse_health(HEALTH_JSON), models: [], has_catalog: false })
+        assert backend_badge(s) == "NPU"
+        let value = parse_health(r#"{"status":"ok","model":"alpha","backend":"gpu"}"#)
+        apply_update(mut s, .Status { server, value, models: [], has_catalog: false })
+        assert backend_badge(s) == "GPU"
+        let scene = ui.Scene.new<Msg>(1280.0, 820.0)
+        let shell = ui.FakeShell {}
+        let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+        let row = ui.key("studio").child("drawer").child("details").child("backend")
+        assert scene.rect_of(row).is_some()
+        discover(mut s, .None, [], false, "alpha", "npu")
+        assert backend_badge(s).is_empty()
+        scene.invalidate()
+        let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+        assert scene.rect_of(row).is_none()
     }
 }
 
@@ -64,22 +101,20 @@ test "remote servers require opt-in and a bare HTTP origin" {
 }
 
 test "remote polling hides client sensors and model files even on a forwarded port" {
-    provide { std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()) } {
+    provide { std.sys.MemFs, PlatformMemory, BackendProcess.Stub, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
         std.sys.Fs.make_dir_all("/weights")?
         std.sys.write_text("/weights/private.gguf", "")?
         std.sys.Fs.make_dir_all("/proc")?
         std.sys.write_text("/proc/meminfo", "MemTotal: 1000 kB\nMemAvailable: 125 kB\n")?
         http.ClientStubCtrl.on_get("/health", 503, "")
         http.ClientStubCtrl.on_get("/v1/models", 503, "")
-        let polls = std.sync.Channel.new<PollTarget>(1)
-        let events = std.sync.Channel.new<Update>(2)
-        defer std.sync.Channel.release(move polls)
-        defer std.sync.Channel.release(move events)
-        assert polls.try_send(.Fixed(DEFAULT_ENDPOINT)).is_ok()
-        std.sync.Channel.close(polls)
-        watch_server(polls, events, .Remote, ["/weights"])
+        let io = transport()
+        defer release_transport(move io)
+        assert io.polls.try_send(.Fixed(DEFAULT_ENDPOINT)).is_ok()
+        io.polls.close()
+        watch_server(io, .Remote, ["/weights"], "/unreachable")
         let s = Console { mode: .Remote, checking: true }
-        while events.try_recv() is .Ok(event) { apply_update(mut s, move event) }
+        while io.events.try_recv() is .Ok(event) { apply_update(mut s, move event) }
         assert !s.checking && !s.connected && s.models.is_empty() && s.sensors.ram.is_none()
         assert http.ClientStubCtrl.request_count() == 2
     }

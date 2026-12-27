@@ -1,7 +1,16 @@
 namespace studio
 
+@repr(C)
 @derive(Copy)
 pub struct Memory { pub used: u64, pub available: u64 }
+
+priv shareable extern service PlatformMemory {
+    fn read(mut ram: Memory) = "studio_memory";
+}
+
+priv fn ram_sample(ram: Memory) -> Option<Memory> {
+    if ram.used == 0 && ram.available == 0 { .None } else { .Some(ram) }
+}
 
 pub struct Sensors {
     pub hvx: Option<u64> = .None,
@@ -18,9 +27,15 @@ pub service TelemetrySource default TelemetrySource.Platform {
     fn sample() -> Sensors;
 }
 
-pub layer TelemetrySource.Platform: TelemetrySource needs { std.sys.Fs } {
+pub layer TelemetrySource.Platform: TelemetrySource needs { std.sys.Fs, PlatformMemory } {
     fn sample() -> Sensors {
-        if std.os.target() is .Linux { linux_sensors() } else { Sensors {} }
+        if std.os.target() is .Linux { return linux_sensors() }
+        if std.os.target() is .Windows {
+            let ram = Memory { used: 0, available: 0 }
+            PlatformMemory.read(mut ram)
+            return Sensors { ram: ram_sample(ram) }
+        }
+        Sensors {}
     }
 }
 
