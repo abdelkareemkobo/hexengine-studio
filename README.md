@@ -24,7 +24,7 @@ To switch servers manually, open **Telemetry → Server**, edit the URL and pres
 
 - Local mode accepts `http://127.0.0.1:PORT`. If Core is offline, Studio can list local GGUF files, including those in `HEXENGINE_MODELS_DIR`.
 - Remote mode accepts an HTTP or HTTPS origin with an explicit port and no credentials, path, query or fragment. Use it for port forwards too. Studio skips local model discovery and hardware readings.
-- Use a trusted network or a tunnel. Plain HTTP sends prompts in clear text. Blood 0.0.23's TLS stack is experimental.
+- Use a trusted network or a tunnel. Plain HTTP sends prompts in clear text. Blood 0.0.25's TLS stack is experimental.
 
 | Core request | What Studio does |
 | --- | --- |
@@ -35,7 +35,7 @@ To switch servers manually, open **Telemetry → Server**, edit the URL and pres
 
 ## Build on Linux
 
-Use Blood **0.0.23**, Clang with C23 support, a Vulkan driver, and development files for Wayland, xkbcommon, XCB, XCB RandR, HarfBuzz, Fontconfig and FreeType. The SDK helper uses curl, sha256sum and unzip to install verified wgpu-native 29.0.1.1 headers and a static library under `.blood/` on ARM64 or x86-64. Blood requires its package and workspace caches to be outside the checkout. Remove the old project-local `XDG_CACHE_HOME` setting if you used it with an earlier version.
+Use Blood **0.0.25**, Clang 19 or later with C23 support, a Vulkan driver, and development files for Wayland, xkbcommon, XCB, XCB RandR, HarfBuzz, Fontconfig and FreeType. The SDK helper uses curl, sha256sum and unzip to install verified wgpu-native 29.0.1.1 headers and a static library under `.blood/wgpu/` on ARM64 or x86-64. Keep Blood's package and workspace caches outside the checkout. Remove the old project-local `XDG_CACHE_HOME` setting if you used it with an earlier version.
 
 ```sh
 tools/fetch-wgpu
@@ -51,11 +51,13 @@ blood build --release --opt 3 --lto thin -o hexengine_studio
 ./hexengine_studio
 ```
 
-The Clang wrapper links the desktop libraries explicitly because Blood disables the inline assembly used by `pkg/ui` for Linux library discovery. It leaves the locked dependencies unchanged.
+Blood 0.0.25 reads the desktop library list from `pkg/ui`'s assembly-free `.blood.deplibs` section. Stock `blood build` can link without wgpu headers, but that executable exits with code 2 when it opens a window. For the local SDK, keep `tools/clang-linux` enabled. It supplies the include and library paths, treats SDK headers as system headers and requires the renderer at compile time.
+
+`blood test` includes randomized SSE and UTF-8 checks and replays server switches against an in-memory state file. To run the suite with sanitizers, use `blood test --asan` and `blood test --ubsan` separately. UBSan covers native C code.
 
 ## Build and run on Android
 
-Studio uses the native `ui.android` Vulkan host on ARM64 tablets running Android 11 or later. Use Blood **0.0.23**, JDK 17 or later, jq, zip, Android SDK platform 36, Build Tools 35.0.0, Platform Tools and NDK r28c. Set `ANDROID_HOME` to the SDK and `ANDROID_NDK_HOME` to the NDK. Put `blood` and `adb` on your path.
+Studio uses the native `ui.android` Vulkan host on ARM64 tablets running Android 11 or later. Use Blood **0.0.25**, JDK 17 or later, jq, zip, Android SDK platform 36, Build Tools 35.0.0, Platform Tools and NDK r28c. Set `ANDROID_HOME` to the SDK and `ANDROID_NDK_HOME` to the NDK. Put `blood` and `adb` on your path.
 
 ```sh
 android/build
@@ -76,6 +78,7 @@ The shared `pkg/ui` views use `ui.app.Runner` on desktop. The polling worker ask
 
 | Target | Status |
 | --- | --- |
-| Linux ARM64 | Native Wayland launch, Vulkan rendering and live sensors verified on 24 December 2026. |
-| Windows x64 and ARM64 | Blood desktop host with unavailable local sensors. LLVM IR generated. Native linking and execution remain unverified. |
-| Android ARM64 | NativeActivity and `ui.android.Surface<Msg>` share the desktop views and HTTP/SSE workers. Always remote, with the server catalog and no local sensors. |
+| Linux ARM64 | Native Wayland launch and Vulkan rendering verified with Blood 0.0.25. Live sensors verified on 24 December 2026. |
+| Windows ARM64 | LLVM IR generated and a ThinLTO executable cross-linked with a Clang wrapper for Zig's MinGW headers. Execution on Windows remains unverified. |
+| Windows x64 | LLVM IR generated. Native linking and execution remain unverified. |
+| Android ARM64 | Debug APK built, signed and verified with Blood 0.0.25. NativeActivity and `ui.android.Surface<Msg>` share the desktop views and HTTP/SSE workers. Always remote, with the server catalog and no local sensors. |

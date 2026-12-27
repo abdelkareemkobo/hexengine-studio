@@ -85,8 +85,8 @@ priv fn change_server(mut s: Console, endpoint: str, instance: Option<ServerInst
 }
 
 priv fn accept_server(mut s: Console, server: Server) -> bool {
-    // Ignore late discovery results after a manual switch.
-    if s.state_file.is_empty() { return server.instance.is_none() && server.endpoint == s.endpoint }
+    // A late state-file fallback can have the same URL as the new manual target.
+    if s.state_file.is_empty() { return server.fixed && server.endpoint == s.endpoint }
     if server.endpoint != s.endpoint || server.instance != s.instance {
         if s.busy || s.switching {
             // Finish the current request, but the port may already have a new owner.

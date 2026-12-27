@@ -82,7 +82,7 @@ priv fn button_style(primary: bool, size: f32, touch: bool = false) -> ui.Style 
         pressed_border: .Some(color(HOVER_RULE)), color: .Some(color(if primary { WHITE } else { INK })),
         font: ui.Font.sized(if touch { 14.0 } else { size }, if primary { ui.FACE_BOLD } else { ui.FACE_MEDIUM }),
         radius: 5.0, pad: if touch { ui.Insets.xy(12.0, 16.0) } else { ui.Insets.xy(10.0, 7.0) },
-        transition: .Curve(ui.motion.SWIFT.enter),
+        transition: .Curve(motion.SWIFT.enter),
     }
 }
 
@@ -118,7 +118,7 @@ priv fn drop_mark(mut v: ui.View<Msg>) {
     v.canvas("drop", ui.Size { w: 16.0, h: 20.0 }) { mut ctx, _time =>
         let ink = color(SECONDARY)
         ctx.tri_solid(ui.canvas.Pt.new(8.0, 0.5), ui.canvas.Pt.new(1.9, 9.8), ui.canvas.Pt.new(14.1, 9.8), ink, 0)
-        ctx.arc(ui.canvas.Pt.new(8.0, 12.5), 3.5, 0.0, ui.motion.TAU, ui.canvas.StrokeStyle { width: 7.0, ink })
+        ctx.arc(ui.canvas.Pt.new(8.0, 12.5), 3.5, 0.0, motion.TAU, ui.canvas.StrokeStyle { width: 7.0, ink })
     }
 }
 
@@ -230,7 +230,7 @@ priv fn model_chip(s: Console, mut v: ui.View<Msg>, width: f32) {
 priv fn composer(s: Console, mut v: ui.View<Msg>, width: f32) {
     let style = v.style(ui.Style {
         border: .Some(color(if s.draft.focused { HOVER_RULE } else { FIELD_RULE })),
-        hover_border: .Some(color(HOVER_RULE)), transition: .Curve(ui.motion.SETTLE.enter), ..framed(PANEL, 6.0)
+        hover_border: .Some(color(HOVER_RULE)), transition: .Curve(motion.SETTLE.enter), ..framed(PANEL, 6.0)
     })
     v.col("composer", ui.Box { style, max_w: 800.0, gap: 8.0, pad: ui.Insets.all(16.0) }) { mut v =>
         editor(s, mut v, std.num.min(width, 800.0) - 32.0)

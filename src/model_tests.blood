@@ -120,6 +120,9 @@ test "TTFT, decode rate, sparkline and buffered usage" {
     assert s.turns[0].answer == "abc" && s.turns[0].tokens == 3
     assert s.rates.len() == 2 && s.turns[0].rate == 40.0
     assert throughput(1, 0) == 0.0
+    assert throughput(0, 1) == 0.0 && throughput(1, std.u64.MAX) > 0.0
+    let peak_rate = throughput(std.u64.MAX, 1)
+    assert spark_height(peak_rate, peak_rate, 34.0) == 34.0
     for i in 1..=64 { rolling(mut s.rates, i.to_f32()) }
     assert s.rates.len() == 60 && s.rates[0] == 5.0
     assert spark_height(5.0, 10.0, 30.0) == 15.0
@@ -668,7 +671,7 @@ test "telemetry chart is absent until the second sample and URL Enter commits th
     let _ = scene.eph.focus_to(details.child("address").child("endpoint"))
     scene.input_with(mut s, .Key { key: .Enter }, draw, event_for_test)
     assert s.endpoint == "http://127.0.0.1:8093" && s.checking && !s.connected
-    apply_update(mut s, .Status { server: Server {}, value: parse_health(HEALTH_JSON), models: [], has_catalog: false })
+    apply_update(mut s, .Status { server: Server { fixed: true }, value: parse_health(HEALTH_JSON), models: [], has_catalog: false })
     assert !s.connected && s.checking
 }
 

@@ -1,6 +1,6 @@
 #!/bin/sh
-# Blood disables inline assembly in dependencies. Skip pkg/ui's ELF
-# .deplibs directives and supply the same desktop libraries at link time.
+# Let pkg/ui select the desktop libraries via .blood.deplibs. Point Clang
+# at the local wgpu SDK and require a renderer even on a headless build host.
 set -eu
 wgpu=$(dirname "$0")/../.blood/wgpu
 case " $* " in
@@ -11,10 +11,8 @@ case " $* " in
             shift 2
             set -- "$mode" -MMD "$@"
         fi
-        exec clang -U__ELF__ -isystem "$wgpu/include" "$@" ;;
+        exec clang -DUI_LINUX_HAS_WGPU=1 -isystem "$wgpu/include" "$@" ;;
     *" -c "*|*" -S "*|*" -E "*) ;;
-    *" -o "*)
-        exec clang "$@" -lwayland-client -lxkbcommon -lxcb -lxcb-randr \
-            -lharfbuzz -lfontconfig -lfreetype "$wgpu/lib/libwgpu_native.a" -ldl -lm ;;
+    *" -o "*) exec clang -L"$wgpu/lib" "$@" ;;
 esac
 exec clang "$@"

@@ -138,7 +138,7 @@ priv fn reply_view(mut v: ui.View<Msg>, answer: str, turn: u64, s: Console, widt
 priv fn turn_view(s: Console, mut v: ui.View<Msg>, i: u64, width: f32) {
     let t = s.turns[i]
     let active = s.busy && i+1 == s.turns.len()
-    let enter = v.style(ui.Style { fade_enter: true, enter_dy: 10.0, transition: .Curve(ui.motion.GLIDE.enter) })
+    let enter = v.style(ui.Style { fade_enter: true, enter_dy: 10.0, transition: .Curve(motion.GLIDE.enter) })
     let card = v.style(framed(0x161514, 4.0))
     let split = split_think(t.answer, active)
     let thought = thought_text(t, split)
@@ -200,7 +200,7 @@ priv fn starters(mut v: ui.View<Msg>, touch: bool) {
 }
 
 priv fn hero(s: Console, mut v: ui.View<Msg>, width: f32) {
-    let style = v.style(ui.Style { fade_enter: true, enter_dy: 8.0, transition: .Curve(ui.motion.GLIDE.enter) })
+    let style = v.style(ui.Style { fade_enter: true, enter_dy: 8.0, transition: .Curve(motion.GLIDE.enter) })
     let height = v.height() - s.safe.top - s.safe.bottom
     let short = height < 540.0
     v.col("start", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: if short { 8.0 } else { 16.0 }, style }) { mut v =>

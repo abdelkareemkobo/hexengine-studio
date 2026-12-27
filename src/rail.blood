@@ -67,7 +67,7 @@ priv fn thermal_bar(mut v: ui.View<Msg>, key: str, value: Option<u64>, width: f3
         std.num.min(mc, 95000).to_f32() / 95000.0
     } else { 0.0 }
     // Smooth native Blood spring on the gauge fill (never stack Style.animate on top of View.spring)
-    let frac = v.spring("bar-$key", target, ui.motion.SETTLE)
+    let frac = v.spring("bar-$key", target, motion.SETTLE)
     v.col(key, ui.Box { gap: 5.0 }) { mut v =>
         kv_row(mut v, "row", key, degrees(value), ink)
         let track = surface(mut v, CARD, 2.0)
@@ -111,7 +111,7 @@ priv fn model_row(s: Console, mut v: ui.View<Msg>, card: DiskModelCard) {
     let loading = active && s.switching
     let style = v.style(ui.Style {
         bg: .Some(color(if active { 0x1e1c1a } else { RAIL })), hover_bg: .Some(color(HOVER)),
-        pressed_bg: .Some(color(PRESSED)), radius: 3.0, transition: .Curve(ui.motion.SWIFT.enter),
+        pressed_bg: .Some(color(PRESSED)), radius: 3.0, transition: .Curve(motion.SWIFT.enter),
     })
     let tag = model_tag(card)
     let name = row_name(card.id, tag)
@@ -128,7 +128,7 @@ priv fn model_row(s: Console, mut v: ui.View<Msg>, card: DiskModelCard) {
 }
 
 priv fn sidebar(s: Console, mut v: ui.View<Msg>, single: bool) {
-    let style = v.style(ui.Style { bg: .Some(color(RAIL)), fade_enter: true, transition: .Curve(ui.motion.SWIFT.enter) })
+    let style = v.style(ui.Style { bg: .Some(color(RAIL)), fade_enter: true, transition: .Curve(motion.SWIFT.enter) })
     let width = if single { ui.Sizing.Fill } else { ui.Sizing.fixed(259.0) }
     v.col("rail", ui.Box { w: width, h: .Fill, style }) { mut v =>
         v.col("brand", ui.Box { gap: 24.0, pad: ui.Insets.xy(16.0, 24.0) }) { mut v =>
@@ -215,7 +215,7 @@ priv fn server_controls(s: Console, mut v: ui.View<Msg>, single: bool) {
 
 priv fn inspector(s: Console, mut v: ui.View<Msg>, width: f32, single: bool) {
     let style = v.style(ui.Style {
-        bg: .Some(color(RAIL)), fade_enter: true, enter_dy: 6.0, transition: .Curve(ui.motion.SETTLE.enter),
+        bg: .Some(color(RAIL)), fade_enter: true, enter_dy: 6.0, transition: .Curve(motion.SETTLE.enter),
     })
     let inner = width - 32.0
     v.col("drawer", ui.Box { w: .Fixed { pt: width }, h: .Fill, style, pad: ui.Insets.xy(16.0, 8.0), gap: 12.0 }) { mut v =>

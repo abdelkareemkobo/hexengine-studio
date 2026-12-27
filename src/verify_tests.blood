@@ -1,0 +1,187 @@
+namespace studio
+
+priv fn chunked(bytes: [u8], mut tape: std.Tape) -> Vec<Piece> {
+    let pending = std.bytes.Bytes.new()
+    let pieces: Vec<Piece> = []
+    let start: u64 = 0
+    for end in 1..=bytes.len() {
+        if end == bytes.len() || tape.pick(8) == 0 {
+            pieces.append_move(feed(mut pending, bytes[start..end]))
+            start = end
+        }
+    }
+    move pieces
+}
+
+test "SSE byte splits and partial think tags preserve visible and private text" {
+    verify.property(seed: 25, trials: 200) { mut tape =>
+        let open = "<think>"
+        let close = "</think>"
+        let a = tape.pick(open.len())
+        let b = tape.pick(close.len())
+        let before = "أ${tape.utf8(12).replace("<", "")}🌿"
+        let hidden = "中${tape.utf8(12).replace("<", "")}文"
+        let after = "é${tape.utf8(12).replace("<", "")}!"
+        let single = split_think("$before$open$hidden$close$after", false)
+        if single.reply != "$before$after" || single.thinking != hidden || single.still_thinking { return false }
+        let frames = ["$before${open[..a]}", "${open[a..]}$hidden${close[..b]}", "${close[b..]}$after"]
+        let reasoning = tape.utf8(12)
+        let wire = ""
+        for text in frames {
+            let delta = "{\"content\":${std.json.encode(text)},\"reasoning_content\":${std.json.encode(reasoning)}}"
+            wire.push("data: {\"choices\":[{\"delta\":$delta}]}\r\n\r\n")
+        }
+        wire.push("data: [DONE]\n")
+        let pending = std.bytes.Bytes.new()
+        let whole = feed(mut pending, wire)
+        let pieces = chunked(wire, mut tape)
+        if whole.len() != 4 || pieces.len() != 4 || !(whole[3] is .Done && pieces[3] is .Done) { return false }
+        let raw = ""
+        for i in 0..3 {
+            let .Content(full) = whole[i] else { return false }
+            let .Content(part) = pieces[i] else { return false }
+            if full.text != frames[i] || part.text != full.text || full.reasoning != reasoning ||
+                part.reasoning != full.reasoning { return false }
+            raw.push(part.text)
+            let live = split_think(raw)
+            if live.reply != (if i < 2 { before } else { single.reply }) ||
+                live.thinking != (if i == 0 { "" } else { single.thinking }) || live.still_thinking != (i == 1) { return false }
+        }
+        true
+    }
+}
+
+test "invalid UTF-8 in SSE content is rejected at any byte split" {
+    verify.property(seed: 26, trials: 128) { mut tape =>
+        let wire = std.bytes.Bytes.new()
+        wire.push_str(r#"data: {"choices":[{"delta":{"content":"<thi"#)
+        // An isolated continuation or a lead byte without its continuation.
+        wire.push_byte((128 + tape.pick(128)).to_u8())
+        wire.push_str("nk>\"}}]}\n")
+        let pending = std.bytes.Bytes.new()
+        let whole = feed(mut pending, wire)
+        let pieces = chunked(wire, mut tape)
+        whole.len() == 1 && whole[0] is .Invalid && pieces.len() == 1 && pieces[0] is .Invalid
+    }
+}
+
+priv const PUBLISHED: str = "http://127.0.0.1:8089"
+
+@derive(Copy, Show)
+priv enum ServerAction { Publish, Restart, Missing, PinDefault, PinPublished, Refresh, Chat, Clear }
+
+@derive(Eq, Hash)
+priv struct Route {
+    endpoint: str = DEFAULT_ENDPOINT,
+    pid: u32 = 0,
+    manual: bool = false,
+    model: str = "",
+    turns: u64 = 0,
+    history_start: u64 = 0,
+}
+
+@derive(Copy)
+priv struct Discovery {}
+
+impl verify.Named<ServerAction> for Discovery {
+    fn action_name(_m: Self, a: ServerAction) -> str { "$a" }
+}
+
+impl verify.Model<Route, ServerAction> for Discovery {
+    fn init(_m: Self, mut out: Vec<Route>) { out.push(Route {}) }
+
+    fn actions(_m: Self, s: Route, mut out: Vec<ServerAction>) {
+        // A file poll can already be in flight when a manual address is applied.
+        out.append_copy([.Publish, .Restart, .Missing, .PinDefault, .PinPublished, .Clear])
+        if s.manual { out.push(.Refresh) }
+        // Three turns can exercise both excluded and retained history in one request.
+        if !s.model.is_empty() && s.turns < 3 { out.push(.Chat) }
+    }
+
+    fn step(_m: Self, s: Route, a: ServerAction) -> Option<Route> {
+        let next = s.clone()
+        match a {
+            .Publish | .Restart | .Missing => if !s.manual {
+                next.endpoint = if a is .Missing { DEFAULT_ENDPOINT } else { PUBLISHED }
+                next.pid = if a is .Missing { 0 } else if a is .Publish { 123 } else { 456 }
+                next.model = "auto"
+            }
+            .PinDefault | .PinPublished => {
+                next.endpoint = if a is .PinDefault { DEFAULT_ENDPOINT } else { PUBLISHED }
+                if next.endpoint != s.endpoint {
+                    next.pid = 0
+                    next.manual = true
+                    next.model = ""
+                }
+            }
+            .Refresh => next.model = "fixed"
+            .Chat => next.turns += 1
+            .Clear => { next.turns = 0; next.history_start = 0 }
+        }
+        if next.endpoint != s.endpoint || next.pid != s.pid { next.history_start = s.turns }
+        .Some(move next)
+    }
+}
+
+priv struct Session { state: Console = Console {}, accept_late: bool = false }
+
+impl verify.Sut<Route, ServerAction> for Session {
+    fn reset(mut sut: Self) { sut.state = Console { state_file: "/state.json" } }
+
+    fn apply(mut sut: Self, a: ServerAction) fails { verify.Refused } {
+        match a {
+            .PinDefault | .PinPublished => {
+                sut.state.endpoint_draft = if a is .PinDefault { DEFAULT_ENDPOINT } else { PUBLISHED }
+                poll_now(mut sut.state)
+            }
+            .Clear => { let _ = on(mut sut.state, .Clear, 0) }
+            .Chat => {
+                let n = sut.state.turns.len()
+                set_draft(mut sut.state, "prompt$n")
+                let .Some(req) = begin_turn(mut sut.state, 0) else { fail verify.Refused {} }
+                if req.endpoint != sut.state.endpoint { fail verify.Refused {} }
+                for i in 0..n {
+                    let include = i >= sut.state.history_start
+                    if req.body.contains("prompt$i") != include || req.body.contains("reply$i") != include {
+                        fail verify.Refused {}
+                    }
+                }
+                apply_reply(mut sut.state, .Text { delta: Delta { text: "reply$n" }, at: 1 })
+                apply_reply(mut sut.state, .Complete)
+            }
+            .Publish | .Restart | .Missing | .Refresh => provide { std.sys.MemFs } {
+                if !(a is .Missing) {
+                    let json = if a is .Restart { STATE_JSON.replace("123", "456") } else { STATE_JSON }
+                    std.sys.write_text("/state.json", json) catch { _ => fail verify.Refused {} }
+                }
+                let target = if a is .Refresh { poll_target(sut.state) }
+                    else { PollTarget.StateFile { path: "/state.json", mode: .Local } }
+                let server = resolve_server(move target)
+                // Mutant infers a fixed target from the lack of an instance.
+                if sut.accept_late { server.fixed = server.instance.is_none() }
+                let id = if a is .Refresh { "fixed" } else { "auto" }
+                apply_update(mut sut.state, .Status { server, value: .None,
+                    models: [DiskModelCard { id, active: true }], has_catalog: true })
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> Route {
+        Route {
+            endpoint: sut.state.endpoint.clone(), manual: sut.state.state_file.is_empty(),
+            pid: if sut.state.instance is .Some(instance) { instance.pid } else { 0 },
+            model: sut.state.active_model_id.clone(),
+            turns: sut.state.turns.len(), history_start: sut.state.history_start,
+        }
+    }
+}
+
+test "manual pins survive late discovery and isolate conversation history" {
+    let spec = verify.spec<Discovery, Route, ServerAction>(Discovery {})
+    let space = spec.explore(.{ deadlock: true })
+    let session = Session {}
+    spec.conform(space, mut session, .{})
+    let mutant = Session { accept_late: true }
+    let proof = spec.try_conform(space, mut mutant, .{})
+    verify.breaks("accept late fallback", proof, op: .Some("ServerAction.Missing"), kind: .Some(.ConformDrift)).assert_caught()
+}

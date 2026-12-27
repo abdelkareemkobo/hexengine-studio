@@ -1,6 +1,6 @@
 Package {
     name: "studio",
-    toolchain: "0.0.23",
+    toolchain: "0.0.25",
     version: "0.1.0",
     entry: "studio.main",
     ffi: Ffi { symbols: ["blood_android_open", "blood_android_close", "blood_android_snapshot", "blood_android_event",
@@ -8,6 +8,7 @@ Package {
     deps: [
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
         Dep { name: "ui.app", source: .Blood, allow_ffi: true },
+        Dep { name: "motion", source: .Blood },
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
         Dep { name: "ui.android", source: .Blood, allow_ffi: true },
     ],

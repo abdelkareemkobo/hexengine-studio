@@ -52,6 +52,7 @@ priv struct ServerInstance { pid: u32, started_unix_s: i64 }
 
 priv struct Server {
     endpoint: str = DEFAULT_ENDPOINT,
+    fixed: bool = false,
     instance: Option<ServerInstance> = .None,
     model: str = "",
 }
@@ -68,7 +69,7 @@ priv fn read_server_state(path: str, mode: ServerMode) -> Option<Server> needs {
 
 priv fn resolve_server(move target: PollTarget) -> Server needs { std.sys.Fs } {
     match move target {
-        .Fixed(endpoint) => Server { endpoint }
+        .Fixed(endpoint) => Server { endpoint, fixed: true }
         .StateFile { path, mode } => read_server_state(path, mode) ?? Server {}
     }
 }
