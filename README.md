@@ -33,6 +33,25 @@ To switch servers manually, open **Telemetry → Server**, edit the URL and pres
 | `POST /v1/models/load` | Send the selected model ID as `{"model":"…"}`. |
 | `POST /v1/chat/completions` | Send conversation messages and consume SSE deltas through `[DONE]` or one buffered JSON reply. |
 
+## Chat history
+
+Choose **+ new session** or press **Ctrl+N** to start another chat. The **Sessions** list shows the most recently updated chats first. Select a title to reopen it or **×** to delete it.
+
+Desktop Studio saves completed turns and stopped replies with partial output in the background and restores the latest readable chat at startup. The files contain plain-text prompts, replies, reasoning and tool calls. Studio atomically replaces each versioned `<id>.json` and then `index.json`. Restored turns are only included in requests when the server address, mode and advertised instance match. Android keeps chats in memory for the current surface.
+
+Set `HEXENGINE_SESSIONS_DIR` to override the default location.
+
+- Windows uses `%LOCALAPPDATA%\hexengine\sessions`.
+- Linux and macOS use `$XDG_STATE_HOME/hexengine/sessions` or `$HOME/.local/state/hexengine/sessions`.
+
+## Download models
+
+In local desktop mode, open **Catalog** beside **Chat models** (**Download models** on first launch). Choose a Llama 3.2 or Qwen GGUF for Snapdragon X or X2. The catalog shows the quantization, download size and backend hint. Core chooses the runtime backend.
+
+Studio streams one HTTPS download at a time from Hugging Face using Blood's HTTP client. Follow progress in MiB and percent or press **Cancel**. Studio checks the byte count, GGUF signature and SHA-256 before renaming the `.part` file. A cancellation or failure removes the partial file. A completed install refreshes discovery and lets a waiting local Core start.
+
+Downloads go to `HEXENGINE_MODELS_DIR` when set, otherwise `%LOCALAPPDATA%\hexengine\models` on Windows or `$HOME/.local/share/hex/models` on Linux. **Delete** in the catalog asks for confirmation and only removes managed GGUF files. Switch away from a loaded model and finish any active request before deleting it.
+
 ## Automatic local Core
 
 On Windows and Linux, place `hexnpu.exe` or `hexnpu` beside the Studio executable or set `HEXENGINE_BIN` to its file path. Set `HEXENGINE_NO_AUTOSTART=1` to keep discovery and manage Core yourself. Remote mode, a nonempty `HEXENGINE_URL` or `HEXENGINE_PORT`, and switching to another URL in Studio also disable automatic launch.

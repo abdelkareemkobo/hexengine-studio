@@ -303,3 +303,45 @@ priv fn worker(work: std.sync.Channel<Work>, events: std.sync.Channel<Update>, c
         if events.send(move event).is_err() { break }
     }
 }
+
+// Separate from the chat reactor's 1 MiB ceiling. Request only a bounded
+// chunk at a time, including when the response has no Content-Length.
+priv fn stream_model(item: CatalogItem, part: str, received: Atomic<u64>) -> DownloadResult
+    needs { std.sys.Fs, http.Client } fails { http.ClientError, std.sys.IoError } {
+    let .Some(url) = download_url(item) else { return .Failed("Invalid model URL.") }
+    let request = http.ClientRequest.get(url).with_timeout(http.ClientTimeout.streaming())
+        .with_max_response_bytes(item.bytes)
+    let opened = http.Client.open(request)?
+    let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
+    defer http.BodyHandle.close_quiet(move body)
+    if status != 200 { return .Failed("Hugging Face returned HTTP $status.") }
+    if headers.get("Content-Length") is .Some(length) && (std.num.parse_u64(length) ?? 0) != item.bytes {
+        return .Failed("Unexpected model size.")
+    }
+    let fd = std.sys.Fs.open(part, .ReadWriteNoFollow)?
+    defer std.sys.Fs.close(move fd)?
+    let st = std.sys.Fs.stat_fd(fd)?
+    if st.kind != .File || st.nlink > 1 { return .Failed("Unsafe partial file.") }
+    std.sys.Fs.truncate(fd, 0)?
+    let hash = std.crypto.Sha256.new()
+    let total: u64 = 0
+    loop {
+        let chunk = http.Client.read_body(mut body, 262144)?
+        if chunk.data.len() > item.bytes - total { return .Failed("Model exceeds expected size.") }
+        let magic = b"GGUF"
+        for i in 0..std.num.min(chunk.data.len(), 4u64.saturating_sub(total)) {
+            if chunk.data[i] != magic[total+i] { return .Failed("Invalid GGUF signature.") }
+        }
+        std.sys.Fs.write_all(fd, chunk.data)?
+        hash.update(chunk.data)
+        total += chunk.data.len()
+        received.store(total, .Release)
+        if chunk.done { break }
+    }
+    if total != item.bytes || total < 4 { return .Failed("Incomplete download. Try again.") }
+    let digest = ""
+    std.enc.push_hex(mut digest, hash.finish(), 32)
+    if digest != item.sha256 { return .Failed("Checksum mismatch. Try again.") }
+    std.sys.Fs.sync(fd, .Stable)?
+    .Verified
+}

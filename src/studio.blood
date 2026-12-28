@@ -1,9 +1,13 @@
 namespace studio
 
+priv enum CatalogAction { Toggle, Download(u64), Cancel, Remove(str), Keep }
+
 priv enum Msg {
+    Catalog(CatalogAction),
     Endpoint(str), Limit(str), Temp(str), Preset(Preset),
     Edit(ui.EditKey), Insert(str), Select { anchor: u64, caret: u64, drag: bool }, Focus,
     Copy { turn: u64, block: u64 },
+    OpenSession(str), DeleteSession(str),
     SelectModel(str), ToggleThink(u64), Sidebar, Inspector,
     Schema, Stream, Clear, Send, Stop, Refresh, Poll, Retry, Dismiss, Latest, ClosePanel,
 }
@@ -165,20 +169,10 @@ priv fn on(mut s: Console, move msg: Msg, now: u64) -> Option<Work> {
         }
         .Schema => s.schema = !s.schema
         .Stream => s.stream = !s.stream
-        .Clear => {
-            stop(mut s)
-            s.turns.clear()
-            s.history_start = 0
-            s.rates.clear()
-            s.copied = ""
-            if s.window_width < 700.0 { s.show_inspector = false }
-            set_draft(mut s, "")
-            if s.touch { s.focus_prompt = false }
-            s.notice = ""
-            s.schema = false
-            s.compact_rail = false
-            s.follow = true
-        }
+        .Catalog(action) => manage_files(mut s, move action)
+        .Clear => { fresh_session(mut s); s.hub.open = false }
+        .OpenSession(id) => open_session(mut s, id)
+        .DeleteSession(id) => remove_session(mut s, id)
         .Send => return submit(mut s, now)
         .Stop => stop(mut s)
         .Refresh => s.last_poll = 0
@@ -234,9 +228,13 @@ priv fn sync_view(mut s: Console, mut scene: ui.Scene<Msg>) -> bool {
     moving
 }
 
-// Each surface owns its queues. Closing them wakes both workers, including
+// Each surface owns its queues. Closing them wakes the workers, including
 // a writer waiting for space in a full stream of deltas.
 priv struct Transport {
+    models: std.sync.Channel<ModelJob>,
+    received: Atomic<u64>,
+    cancel: Atomic<u64>,
+    history: std.sync.Channel<HistoryJob>,
     work: std.sync.Channel<Work>,
     polls: std.sync.Channel<PollTarget>,
     events: std.sync.Channel<Update>,
@@ -246,6 +244,10 @@ priv struct Transport {
 
 priv fn transport() -> Transport {
     Transport {
+        models: std.sync.Channel.new<ModelJob>(0),
+        received: Atomic.new<u64>(0),
+        cancel: Atomic.new<u64>(0),
+        history: std.sync.Channel.new<HistoryJob>(0),
         work: std.sync.Channel.new<Work>(0),
         polls: std.sync.Channel.new<PollTarget>(1),
         events: std.sync.Channel.new<Update>(128),
@@ -257,13 +259,18 @@ priv fn transport() -> Transport {
 priv fn shutdown(io: Transport) {
     io.autostart.store(0, .Release)
     io.current.store(std.u64.MAX, .Release)
+    io.cancel.store(1, .Release)
+    io.models.close()
+    io.history.close()
     io.work.close()
     io.polls.close()
     io.events.close()
 }
 
 priv fn release_transport(move io: Transport) {
-    let Transport { work, polls, events, .. } = move io
+    let Transport { models, history, work, polls, events, .. } = move io
+    std.sync.Channel.release(move models)
+    std.sync.Channel.release(move history)
     std.sync.Channel.release(move work)
     std.sync.Channel.release(move polls)
     std.sync.Channel.release(move events)
@@ -271,6 +278,13 @@ priv fn release_transport(move io: Transport) {
 
 priv fn pump(mut s: Console, io: Transport, now: u64) -> bool {
     let changed = expire_copy(mut s, now)
+    if downloading(s.hub) {
+        let received = io.received.load(.Acquire)
+        if received != s.hub.transfer.received {
+            s.hub.transfer.received = received
+            changed = true
+        }
+    }
     if !s.polling && (s.last_poll == 0 || now.saturating_sub(s.last_poll) >= 1000000000) {
         if io.polls.try_send(poll_target(s)).is_ok() {
             s.last_poll = now
@@ -281,12 +295,14 @@ priv fn pump(mut s: Console, io: Transport, now: u64) -> bool {
         apply_update(mut s, move event)
         changed = true
     }
+    flush_history(mut s, io)
     changed
 }
 
 priv fn dispatch(mut s: Console, move msg: Msg, io: Transport, now: u64) {
     let discovering = s.state_file.is_some()
     let job = on(mut s, move msg, now)
+    flush_models(mut s, io)
     // Revoke permission even for a discovery poll already in flight.
     if discovering && s.state_file.is_none() { io.autostart.store(0, .Release) }
     io.current.store(s.epoch, .Release)
@@ -296,6 +312,7 @@ priv fn dispatch(mut s: Console, move msg: Msg, io: Transport, now: u64) {
             else { apply_reply(mut s, .Failed("Request queue closed.")) }
         }
     }
+    flush_history(mut s, io)
 }
 
 priv fn desktop(io: Transport, mode: ServerMode) -> u8
@@ -304,6 +321,9 @@ priv fn desktop(io: Transport, mode: ServerMode) -> u8
     defer r.close()
     r.font(ui.FACE_USER, arabic_font(std.os.target()))
     let s = startup_console(mode)
+    s.history.seed = std.sys.Clock.wall().ns.to_u64()
+    s.history.restoring = true
+    defer { stop(mut s); flush_history(mut s, io) }
     let moving = false
     loop {
         let now = std.sys.Clock.now()
@@ -349,11 +369,25 @@ pub fn main() -> u8 {
         let mode = server_mode()
         let dirs = if mode == .Local { model_dirs() } else { [] }
         let binary = backend_binary(mode)
+        let sessions = session_dir()
+        let destination = if mode == .Local { install_dir(std.os.target(), model_roots()) } else { "" }
+        let transfers = http.ClientReactorConfig { max_idle_per_host: 0, read_chunk_bytes: 65536 }
+        let redirects = http.RedirectConfig { max_redirects: 5 }
         scope {
+            let downloads = fork {
+                if mode == .Local {
+                    provide { http.Client.Reactor(transfers), http.Client.Redirects(redirects), ModelSource.HuggingFace } {
+                        model_worker(io, destination)
+                    }
+                }
+            }
+            let history = fork { history_worker(io, sessions) }
             let reader = fork { provide { BackendProcess.Live } { watch_server(io, mode, dirs, binary) } }
             let writer = fork { worker(io.work, io.events, io.current) }
             let code = desktop(io, mode)
             shutdown(io)
+            std.tasks.Task.join_ok(move downloads)
+            std.tasks.Task.join_ok(move history)
             std.tasks.Task.join_ok(move reader)
             std.tasks.Task.join_ok(move writer)
             code

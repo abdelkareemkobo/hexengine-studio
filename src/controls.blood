@@ -161,7 +161,8 @@ priv fn header(s: Console, mut v: ui.View<Msg>, width: f32) {
             activity(mut v)
             label(mut v, "busy", if s.stream { "Streaming" } else { "Working" }, 12.0, ui.FACE_REGULAR, WARM)
         } else if width > (if s.touch { 440.0 } else { 340.0 }) {
-            let title = if s.turns.is_empty() { "new session" } else { shorten(s.turns[0].prompt.replace("\n", " "), if width > 750.0 { 56 } else if width > 630.0 { 42 } else if width > 410.0 { 22 } else { 15 }) }
+            let title = if s.turns.is_empty() { "new session" } else { shorten(session_title(s.turns[0].prompt),
+                if width > 750.0 { 50 } else if width > 630.0 { 42 } else if width > 410.0 { 22 } else { 15 }) }
             if has_arabic(title) {
                 directional_row(mut v, "name", title, rtl(title), 12.5, SECONDARY, ui.FACE_REGULAR, .Hug, true)
             } else { label(mut v, "name", title, 12.5, ui.FACE_REGULAR, SECONDARY) }

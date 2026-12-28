@@ -90,6 +90,7 @@ priv struct Request {
     stream: bool,
 }
 
+@derive(std.Json)
 priv struct ToolCall {
     index: u64,
     name: str = "",
@@ -146,6 +147,7 @@ priv fn split_think(raw: str, streaming: bool = true) -> SplitAnswer {
     move out
 }
 
+@derive(std.Json)
 priv struct Turn {
     prompt: str,
     model: str = "",
@@ -247,12 +249,16 @@ priv struct ModelRoots {
 }
 
 priv fn model_dirs() -> Vec<str> needs { std.sys.Env } {
-    model_paths(std.os.target(), ModelRoots {
+    model_paths(std.os.target(), model_roots())
+}
+
+priv fn model_roots() -> ModelRoots needs { std.sys.Env } {
+    ModelRoots {
         custom: std.sys.Env.var("HEXENGINE_MODELS_DIR") ?? "",
         home: std.sys.Env.var("HOME") ?? "",
         local: std.sys.Env.var("LOCALAPPDATA") ?? "",
         profile: std.sys.Env.var("USERPROFILE") ?? "",
-    })
+    }
 }
 
 priv fn model_paths(os: std.os.Os, roots: ModelRoots) -> Vec<str> {
@@ -295,7 +301,7 @@ priv fn local_models(dirs: Vec<str>) -> Vec<DiskModelCard> needs { std.sys.Fs } 
 priv fn short_model_label(id: str) -> str {
     let start = try { id.rfind("/")? + 1 } catch { NotFound {} => 0 }
     let end = id.len()
-    if end - start >= 5 && std.text.eq_ignore_ascii_case(id[end-5..], ".gguf") { end -= 5 }
+    if end - start >= 5 && id.is_char_boundary(end-5) && std.text.eq_ignore_ascii_case(id[end-5..], ".gguf") { end -= 5 }
     let base: view str = id[start..end]
     base.to_owned().replace("-Instruct", "").replace("-instruct", "")
 }
@@ -310,6 +316,8 @@ priv struct Console {
     mode: ServerMode = .Local,
     touch: bool = false,
     safe: ui.Insets = ui.Insets.zero(),
+    history: History = History {},
+    hub: Hub = Hub {},
     history_start: u64 = 0,
     endpoint: str = DEFAULT_ENDPOINT,
     endpoint_draft: str = DEFAULT_ENDPOINT,
@@ -450,7 +458,8 @@ priv fn discover(mut s: Console, move health: Option<Health>, move models: Vec<D
 }
 
 priv fn can_send(s: Console) -> bool {
-    s.connected && !s.no_chat && !s.switching && !s.busy
+    s.connected && !s.no_chat && !s.switching && !s.busy && s.hub.removing.is_empty() && s.history.opening.is_empty() &&
+        (s.history.removing.is_empty() || s.history.removing != s.history.active)
 }
 
 priv fn current_model(s: Console) -> str {
@@ -522,11 +531,12 @@ priv fn stop(mut s: Console) {
     s.busy = false
     let i = s.turns.len() - 1
     s.turns[i].finish = "stopped"
+    remember(mut s)
     s.last_poll = 0
 }
 
 priv fn select_model(mut s: Console, id: str) -> Option<ModelSwitchReq> {
-    if !(s.models.any { card => card.id == id && chat_model(card) }) { return .None }
+    if !s.hub.removing.is_empty() || !(s.models.any { card => card.id == id && chat_model(card) }) { return .None }
     stop(mut s)
     s.epoch += 1
     s.notice = ""
@@ -551,6 +561,8 @@ priv fn select_model(mut s: Console, id: str) -> Option<ModelSwitchReq> {
 priv enum Reply { Text { delta: Delta, at: u64 }, Complete, Failed(str) }
 
 priv enum Update {
+    History(HistoryUpdate),
+    Hub(HubUpdate),
     Status { server: Server, value: Option<Health>, models: Vec<DiskModelCard>, has_catalog: bool },
     Loaded { id: u64, result: Result<(), str> },
     Sample(Sensors),
@@ -618,13 +630,17 @@ priv fn apply_reply(mut s: Console, move reply: Reply) {
         }
     }
     s.busy = false
+    remember(mut s)
     s.last_poll = 0
 }
 
 priv fn apply_update(mut s: Console, move event: Update) {
     match move event {
+        .Hub(update) => accept_hub(mut s, move update)
+        .History(result) => accept_history(mut s, move result)
         .Status { server, value, models, has_catalog } => {
             if !accept_server(mut s, server) { return }
+            check_origin(mut s)
             s.startup = move server.startup
             discover(mut s, move value, move models, has_catalog, server.model, server.backend)
         }

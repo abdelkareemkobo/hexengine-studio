@@ -1,0 +1,274 @@
+namespace studio
+
+// Filenames are case-sensitive. Pin the exact byte count and LFS SHA-256
+// even though the resolve URL follows main, like hexnpu pull.
+priv struct CatalogItem {
+    label: str, repo: str, filename: str, quant: str, size: str, bytes: u64, sha256: str,
+    backend: str = "NPU + GPU",
+}
+
+priv const MODELS: [CatalogItem; 4] = [
+    CatalogItem {
+        label: "Llama 3.2 1B Instruct", repo: "bartowski/Llama-3.2-1B-Instruct-GGUF",
+        filename: "Llama-3.2-1B-Instruct-Q4_0.gguf", quant: "Q4_0", size: "773 MB", bytes: 773025920,
+        sha256: "fa0390e7c043f89ae1847bd6682d748041a99d4ef3de0e0b27d33b6af97a8be8",
+    },
+    CatalogItem {
+        label: "Qwen 2.5 1.5B Instruct", repo: "Qwen/Qwen2.5-1.5B-Instruct-GGUF",
+        filename: "qwen2.5-1.5b-instruct-q4_k_m.gguf", quant: "Q4_K_M", size: "1.12 GB", bytes: 1117320736,
+        sha256: "6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e",
+    },
+    CatalogItem {
+        label: "Qwen 2.5 3B Instruct", repo: "Qwen/Qwen2.5-3B-Instruct-GGUF",
+        filename: "qwen2.5-3b-instruct-q4_k_m.gguf", quant: "Q4_K_M", size: "2.10 GB", bytes: 2104932768,
+        sha256: "626b4a6678b86442240e33df819e00132d3ba7dddfe1cdc4fbb18e0a9615c62d",
+    },
+    CatalogItem {
+        label: "Qwen 3 8B", repo: "Qwen/Qwen3-8B-GGUF",
+        filename: "Qwen3-8B-Q4_K_M.gguf", quant: "Q4_K_M", size: "5.03 GB", bytes: 5027783488,
+        sha256: "d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785",
+    },
+]
+
+priv fn install_dir(os: std.os.Os, roots: ModelRoots) -> str {
+    if !roots.custom.trim_view().is_empty() { return roots.custom.trim() }
+    if os is .Windows {
+        if roots.local.is_empty() { return "" }
+        return std.path.join_in(.Windows, roots.local, r"hexengine\models")
+    }
+    if roots.home.is_empty() { return "" }
+    std.path.join_in(.Posix, roots.home, ".local/share/hex/models")
+}
+
+priv fn hf_segment(name: str) -> bool {
+    if name.is_empty() || name.starts_with(".") || name.starts_with("-") || name.ends_with(".") ||
+        name.contains("..") { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '.' && c != '-' && c != '_' { return false }
+    }
+    true
+}
+
+priv fn model_filename(name: str) -> bool {
+    hf_segment(name) && name.ends_with(".gguf") && !device_name(name[..name.find(".") ?? name.len()])
+}
+
+priv fn download_url(item: CatalogItem) -> Option<str> {
+    let parts = item.repo.split("/")
+    if parts.len() != 2 || !hf_segment(parts[0]) || !hf_segment(parts[1]) || !model_filename(item.filename) {
+        return .None
+    }
+    .Some("https://huggingface.co/${item.repo}/resolve/main/${item.filename}?download=true")
+}
+
+priv fn managed_files(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    if dir.is_empty() { return [] }
+    let files: Vec<str> = []
+    let entries = std.sys.Fs.list(dir) ?? []
+    for entry in move entries {
+        if entry.kind == .File && model_filename(entry.name) { files.push(move entry.name) }
+    }
+    files.sort()
+    move files
+}
+
+priv fn delete_model(dir: str, name: str) -> bool needs { std.sys.Fs } {
+    if dir.is_empty() || !model_filename(name) { return false }
+    let path = std.path.join(dir, name)
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    st.kind == .File && (try std.sys.Fs.remove(path)).is_ok()
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Phase { Idle, Downloading, Installed, Failed, Cancelled }
+
+priv struct Download {
+    phase: Phase = .Idle,
+    filename: str = "",
+    received: u64 = 0,
+    cancelling: bool = false,
+}
+
+priv enum ModelJob { Scan, Install(CatalogItem), Remove(str) }
+priv enum DownloadResult { Verified, Failed(str), Cancelled }
+priv enum HubResult { Scanned, Finished(DownloadResult), Removed(bool) }
+priv struct HubUpdate { files: Vec<str>, result: HubResult }
+
+priv struct Hub {
+    open: bool = false,
+    files: Vec<str> = [],
+    transfer: Download = Download {},
+    removing: str = "",
+    confirm: str = "",
+    error: str = "",
+    job: Option<ModelJob> = .None,
+}
+
+priv fn downloading(hub: Hub) -> bool { hub.transfer.phase == .Downloading }
+
+priv fn start_download(mut hub: Hub, item: CatalogItem) -> bool {
+    if downloading(hub) || !hub.removing.is_empty() || hub.files.contains(item.filename) ||
+        download_url(item).is_none() { return false }
+    hub.transfer = Download { phase: .Downloading, filename: item.filename.clone() }
+    hub.confirm = ""
+    hub.error = ""
+    hub.job = .Some(.Install(item.clone()))
+    true
+}
+
+priv fn finish_download(mut hub: Hub, move result: DownloadResult) {
+    if !downloading(hub) { return }
+    hub.transfer.cancelling = false
+    hub.transfer.phase = match move result {
+        .Verified => .Installed
+        .Failed(message) => { hub.error = move message; .Failed }
+        .Cancelled => .Cancelled
+    }
+}
+
+priv fn matches_file(id: str, name: str) -> bool {
+    if id.is_empty() { return false }
+    short_model_label(std.text.ascii_lower_str(id).replace("\\", "/")) ==
+        short_model_label(std.text.ascii_lower_str(name))
+}
+
+priv fn removable(s: Console, name: str) -> bool {
+    if s.mode != .Local || s.touch || s.checking || s.busy || s.switching || downloading(s.hub) ||
+        !s.hub.removing.is_empty() || !model_filename(name) || !s.hub.files.contains(name) { return false }
+    if (s.connected || !s.load_on_send) &&
+        (matches_file(s.active_model_id, name) || matches_file(s.selected_model, name)) { return false }
+    if s.health is .Some(h) && matches_file(h.model, name) { return false }
+    !(s.models.any { card => card.active && matches_file(card.id, name) })
+}
+
+priv fn manage_files(mut s: Console, move msg: CatalogAction) {
+    if s.mode != .Local || s.touch { return }
+    match move msg {
+        .Toggle => {
+            s.hub.open = !s.hub.open
+            s.hub.confirm = ""
+            if s.hub.open && !downloading(s.hub) && s.hub.removing.is_empty() { s.hub.job = .Some(.Scan) }
+        }
+        .Download(index) => {
+            if index < MODELS.len() { let _ = start_download(mut s.hub, MODELS[index]) }
+        }
+        .Cancel => if downloading(s.hub) { s.hub.transfer.cancelling = true }
+        .Remove(name) => {
+            if !removable(s, name) { return }
+            if s.hub.confirm != name { s.hub.confirm = move name; return }
+            s.hub.confirm = ""
+            s.hub.error = ""
+            s.hub.removing = name.clone()
+            s.hub.job = .Some(.Remove(move name))
+        }
+        .Keep => s.hub.confirm = ""
+    }
+}
+
+priv fn accept_hub(mut s: Console, move update: HubUpdate) {
+    let HubUpdate { files, result } = move update
+    s.hub.files = move files
+    match move result {
+        .Scanned => return
+        .Finished(outcome) => finish_download(mut s.hub, move outcome)
+        .Removed(ok) => {
+            if !ok { s.hub.error = "Could not delete model." }
+            else {
+                if s.hub.transfer.filename == s.hub.removing { s.hub.transfer = Download {} }
+                if !s.connected && s.load_on_send && matches_file(s.active_model_id, s.hub.removing) {
+                    s.active_model_id = ""
+                    s.selected_model = ""
+                    s.load_on_send = false
+                    s.manual_model = false
+                }
+            }
+            s.hub.removing = ""
+        }
+    }
+    // The next poll also runs the waiting local Core launch path.
+    s.last_poll = 0
+}
+
+// The worker owns publication and cleanup. A source can only fill the
+// private staging file. Tests supply a stub HTTP client or a scripted source.
+priv shareable service ModelSource {
+    fn fetch(item: CatalogItem, part: str, received: Atomic<u64>) -> DownloadResult;
+}
+
+pub layer ModelSource.HuggingFace: ModelSource needs { http.Client, std.sys.Fs } {
+    fn fetch(item: CatalogItem, part: str, received: Atomic<u64>) -> DownloadResult {
+        try {
+            stream_model(item, part, received)?
+        } catch {
+            http.ClientError.Request { .. } => .Failed("Network error. Try again.")
+            std.sys.IoError { .. } => .Failed("Check disk space and permissions.")
+            http.ClientError.Response { .. } => .Failed("Download interrupted. Try again.")
+        }
+    }
+}
+
+priv fn cancel_transfer(cancel: Atomic<u64>) -> DownloadResult needs { std.tasks.Tasks } {
+    while cancel.load(.Acquire) == 0 {
+        std.tasks.sleep(std.time.millis(32)) catch { std.tasks.Cancelled {} => break }
+    }
+    .Cancelled
+}
+
+priv fn publish_part(part: str, path: str, expected: u64, move result: DownloadResult)
+    -> DownloadResult needs { std.sys.Fs } {
+    if result is .Verified {
+        if (try std.sys.Fs.stat(part)) is .Ok(st) && st.kind == .File && st.len == expected &&
+            !(std.sys.Fs.exists(path) ?? true) && (try std.sys.Fs.rename(part, path)).is_ok() { return .Verified }
+        result = .Failed("Could not install model.")
+    }
+    if (try std.sys.Fs.remove(part)).is_err() { return .Failed("Could not remove partial file.") }
+    move result
+}
+
+priv fn install_model(dir: str, item: CatalogItem, received: Atomic<u64>, cancel: Atomic<u64>)
+    -> DownloadResult needs { std.sys.Fs, std.tasks.Tasks, ModelSource } {
+    if cancel.load(.Acquire) != 0 { return .Cancelled }
+    if dir.is_empty() || download_url(item).is_none() { return .Failed("Invalid model path.") }
+    let path = std.path.join(dir, item.filename)
+    let part = "$path.part"
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        if std.sys.Fs.exists(path)? { return .Failed("Model already exists.") }
+        // Use the same nonblocking lock as Core. A cancelled socket race
+        // unwinds and closes its writer before the rename or unlink.
+        std.sys.Fs.with_lock(part, .ExclusiveNonBlocking) {
+            let result = race { ModelSource.fetch(item, part, received), cancel_transfer(cancel) }
+            if cancel.load(.Acquire) != 0 { result = .Cancelled }
+            publish_part(part, path, item.bytes, move result)
+        }?
+    } catch {
+        std.sys.IoError { .. } => .Failed("Check model folder or file lock.")
+    }
+}
+
+priv fn model_worker(io: Transport, dir: str) needs { std.sys.Fs, std.tasks.Tasks, ModelSource } {
+    while (try io.models.recv()) is .Ok(job) {
+        let result: HubResult = match move job {
+            .Scan => HubResult.Scanned
+            .Install(item) => .Finished(install_model(dir, item, io.received, io.cancel))
+            .Remove(name) => .Removed(delete_model(dir, name))
+        }
+        let update = HubUpdate { files: managed_files(dir), result }
+        if io.events.send(.Hub(move update)).is_err() { break }
+    }
+}
+
+priv fn flush_models(mut s: Console, io: Transport) {
+    if s.hub.transfer.cancelling { io.cancel.store(1, .Release) }
+    if std.mem.take(mut s.hub.job) is .Some(task) {
+        if task is .Install(_) {
+            io.cancel.store(0, .Release)
+            io.received.store(0, .Release)
+        }
+        if io.models.try_send(move task).is_err() {
+            s.hub.removing = ""
+            finish_download(mut s.hub, .Failed("Model queue closed."))
+        }
+    }
+}

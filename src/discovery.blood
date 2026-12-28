@@ -47,7 +47,7 @@ priv fn poll_target(s: Console) -> PollTarget {
     else { .Fixed(s.endpoint.clone()) }
 }
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, std.Json)
 priv struct ServerInstance { pid: u32, started_unix_s: i64 }
 
 priv struct Server {

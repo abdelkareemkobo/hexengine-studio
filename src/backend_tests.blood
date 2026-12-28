@@ -352,3 +352,34 @@ test "verify managed Core ownership, discovery, restart limits and cleanup" {
         verify.breaks("$fault", proof, kind: .Some(.ConformDrift)).assert_caught()
     }
 }
+
+test "a verified install wakes the waiting local Core on the next poll" {
+    let calls = Calls {}
+    let bytes = chat_fixture("qwen3")
+    let item = test_item(bytes)
+    item.filename = "a.gguf"
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Clock.Fixed,
+        http.Client.Stub(http.ClientStubConfig.empty()), ModelSource.HuggingFace,
+        PlatformMemory, BackendProcess.Fake(calls, .Poll) } {
+        offline_core()
+        std.sys.Fs.make_dir_all("/bin")?
+        std.sys.write_text("/bin/core", "")?
+        let s = worker_polls()
+        assert s.startup.contains("GGUF") && calls.starts.load(.Relaxed) == 0
+        http.ClientStubCtrl.on_bytes(.Get, .Url(download_url(item) ?? ""), 200, move bytes)
+        let io = transport()
+        defer release_transport(move io)
+        assert start_download(mut s.hub, item)
+        flush_models(mut s, io)
+        io.models.close()
+        model_worker(io, "/models")
+        s.last_poll = 1
+        assert pump(mut s, io, 2) && s.last_poll == 0 && s.hub.transfer.phase == .Installed
+        let _ = pump(mut s, io, 3)
+        io.polls.close()
+        watch_server(io, s.mode, ["/models"], "/bin/core")
+        let _ = pump(mut s, io, 4)
+        assert s.models.len() == 1 && s.models[0].id == item.filename && s.startup.contains("Starting")
+        assert calls.starts.load(.Relaxed) == 1
+    }
+}

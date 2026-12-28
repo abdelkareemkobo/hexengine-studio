@@ -1,0 +1,347 @@
+namespace studio
+
+priv fn test_item(data: [u8]) -> CatalogItem {
+    let hash = std.crypto.Sha256.new()
+    hash.update(data)
+    let sha256 = ""
+    std.enc.push_hex(mut sha256, hash.finish(), 32)
+    CatalogItem { filename: "tiny.gguf", sha256, bytes: data.len(), ..MODELS[0] }
+}
+
+test "model catalog uses Core resolve URLs, pinned sizes and only the writable model root" {
+    assert install_dir(.Windows, ModelRoots { custom: " D:/models " }) == "D:/models"
+    assert install_dir(.Windows, ModelRoots { local: r"C:\Local" }) == r"C:\Local\hexengine\models"
+    assert install_dir(.Windows, ModelRoots { profile: "C:/user" }).is_empty()
+    assert install_dir(.Linux, ModelRoots { home: "/user/" }) == "/user/.local/share/hex/models"
+    assert install_dir(.Linux, ModelRoots {}).is_empty()
+    let seen: Set<str> = Set.new()
+    for item in MODELS {
+        assert seen.insert_str_view(item.filename) && model_filename(item.filename)
+        assert item.sha256.len() == 64 && std.enc.is_lower_hex(item.sha256)
+        assert item.bytes > 700000000 && item.bytes <= 5600000000
+        assert download_url(item) == .Some("https://huggingface.co/${item.repo}/resolve/main/${item.filename}?download=true")
+    }
+    assert MODELS[3].bytes > 4294967295
+    for repo in ["", "no-owner", "owner/..", "/a", "a/b/c", "org/evil?", "org/-flag"] {
+        assert download_url(CatalogItem { repo: repo.clone(), ..MODELS[0] }).is_none()
+    }
+}
+
+test "hostile model names cannot start transfers or delete files outside the managed folder" {
+    provide { std.sys.MemFs } {
+        let hub = Hub {}
+        std.sys.Fs.make_dir_all("/models")?
+        std.sys.write_text("/protected.gguf", "keep")?
+        for name in ["", "model", ".gguf", "/protected.gguf", "../protected.gguf", r"..\protected.gguf",
+                "x..y.gguf", "a/b.gguf", r"C:\a.gguf", "a:b.gguf", "a.gguf.part", "aux.gguf", "LPT2.gguf",
+                "bad\0.gguf", "a%2fb.gguf", "a?x.gguf", ".hidden.gguf"] {
+            assert !model_filename(name)
+            assert !start_download(mut hub, CatalogItem { filename: name.clone(), ..MODELS[0] })
+            assert !delete_model("/models", name)
+        }
+        assert hub.job.is_none() && hub.transfer.phase == .Idle
+        assert std.sys.Fs.read_text("/protected.gguf")? == "keep"
+        std.sys.Fs.make_dir_all("/models/dir.gguf")?
+        std.sys.write_text("/models/a.gguf", "GGUF")?
+        std.sys.write_text("/models/b.gguf.part", "GG")?
+        assert managed_files("/models") == ["a.gguf"]
+        assert !delete_model("/models", "dir.gguf") && !delete_model("", "a.gguf")
+        assert delete_model("/models", "a.gguf") && managed_files("/models").is_empty()
+    }
+}
+
+test "streamed redirect installs only verified bytes and makes the GGUF eligible for automatic Core" {
+    let bytes = chat_fixture("qwen2")
+    let item = test_item(bytes)
+    let config = http.ClientStubConfig.empty().with_chunk_size(777)
+    let redirect = http.RedirectConfig {}
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, http.Client.Stub(move config),
+            http.Client.Redirects(redirect), ModelSource.HuggingFace } {
+        let headers = http.ClientHeaders.new()
+        headers.append("Location", "https://cdn.example/file")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Url(download_url(item) ?? ""), 302, move headers, []))
+        http.ClientStubCtrl.on_bytes(.Get, .Url("https://cdn.example/file"), 200, bytes.clone())
+        let io = transport()
+        defer release_transport(move io)
+        let s = Console {}
+        assert start_download(mut s.hub, item)
+        assert !start_download(mut s.hub, item) && !start_download(mut s.hub, MODELS[2])
+        let .Some(task) = std.mem.take(mut s.hub.job) else { assert false; return }
+        assert io.models.try_send(move task).is_ok()
+        io.models.close()
+        model_worker(io, "/storage/models")
+        let _ = pump(mut s, io, 50)
+        assert s.hub.error == "" && s.hub.transfer.phase == .Installed
+        assert s.hub.transfer.received == item.bytes && s.last_poll == 0
+        assert s.hub.files == [item.filename.clone()] && !start_download(mut s.hub, item)
+        assert std.sys.Fs.read("/storage/models/tiny.gguf")? == bytes
+        assert !std.sys.Fs.exists("/storage/models/tiny.gguf.part")?
+        let dirs: Vec<str> = ["/storage/models"]
+        assert launch_model(dirs, local_models(dirs)) == "/storage/models/tiny.gguf"
+        assert http.ClientStubCtrl.request_count() == 2 && http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "short bodies, oversized data, HTML, checksum, redirects and network failures never publish" {
+    let item = test_item("GGUFok")
+    let redirect = http.RedirectConfig {}
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()),
+            http.Client.Redirects(redirect), ModelSource.HuggingFace } {
+        let io = transport()
+        defer release_transport(move io)
+        for body in ["", "GGUF", "GGUFtoo many", "<html>", "GGUFno"] {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.set_chunk_size(1)
+            http.ClientStubCtrl.on(.Get, .Any, 200, body)
+            assert install_model("/m", item, io.received, io.cancel) is .Failed(_)
+            assert std.sys.Fs.list("/m")?.is_empty() && http.ClientStubCtrl.open_body_count() == 0
+        }
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.add_route(http.StubRoute.any(.Any, .BodyErr {
+            prefix: b"GGUF", kind: .BodyRead("disconnected"),
+        }))
+        assert install_model("/m", item, io.received, io.cancel) is .Failed(_)
+        assert io.received.load(.Acquire) == 4 && std.sys.Fs.list("/m")?.is_empty()
+        http.ClientStubCtrl.clear_routes()
+        let headers = http.ClientHeaders.new()
+        headers.append("Location", "http://cdn.example/model")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Any, 302, move headers, []))
+        assert install_model("/m", item, io.received, io.cancel) is .Failed(_)
+        assert std.sys.Fs.list("/m")?.is_empty() && http.ClientStubCtrl.open_body_count() == 0
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(.Get, .Any, 403, "")
+        assert install_model("/m", item, io.received, io.cancel) is .Failed(_)
+        assert std.sys.Fs.list("/m")?.is_empty()
+    }
+}
+
+pub layer ModelSource.Interrupted(cancel: Atomic<u64>): ModelSource needs { std.sys.Fs } {
+    fn fetch(_item: CatalogItem, part: str, received: Atomic<u64>) -> DownloadResult {
+        let fd = std.sys.Fs.open(part, .ReadWriteNoFollow) catch { std.sys.IoError { .. } => return .Failed("open") }
+        defer std.sys.Fs.close_quiet(move fd)
+        if (try std.sys.Fs.write_all(fd, b"GGUF")).is_err() { return .Failed("write") }
+        received.store(4, .Release)
+        cancel.store(1, .Release)
+        .Verified
+    }
+}
+
+test "cancel wins a race with completion, cleans the part and preserves an existing install" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs } {
+        check_cancellation(Atomic.new<u64>(0))?
+    }
+}
+
+priv fn check_cancellation(stop: Atomic<u64>) needs { std.tasks.Tasks, std.sys.Fs, std.test.Asserts }
+    fails { std.sys.IoError, std.Malformed } {
+    let received = Atomic.new<u64>(0)
+    let item = test_item("GGUFok")
+    provide { ModelSource.Interrupted(stop) } {
+        assert install_model("/m", item, received, stop) is .Cancelled
+        assert received.load(.Acquire) == 4 && std.sys.Fs.list("/m")?.is_empty()
+        stop.store(0, .Release)
+        std.sys.write_text("/m/tiny.gguf", "keep")?
+        assert install_model("/m", item, received, stop) is .Failed(_)
+        assert std.sys.Fs.read_text("/m/tiny.gguf")? == "keep"
+        assert !std.sys.Fs.exists("/m/tiny.gguf.part")?
+    }
+}
+
+test "catalog requires local mode and protects a loaded, busy or switching model" {
+    let name = MODELS[0].filename.clone()
+    let s = Console { mode: .Remote }
+    manage_files(mut s, .Toggle)
+    manage_files(mut s, .Download(0))
+    assert !s.hub.open && s.hub.job.is_none()
+    s.mode = .Local
+    s.hub.files = [name.clone()]
+    s.active_model_id = "llama-3.2-1b-instruct-q4_0"
+    assert !removable(s, name)
+    s.active_model_id = "other"
+    s.busy = true
+    assert !removable(s, name)
+    s.busy = false
+    s.switching = true
+    assert !removable(s, name)
+    s.switching = false
+    assert removable(s, name)
+    manage_files(mut s, .Remove(name.clone()))
+    assert s.hub.confirm == name && s.hub.job.is_none()
+    manage_files(mut s, .Remove(name.clone()))
+    assert s.hub.job is .Some(.Remove(file)) && file == name
+    assert !can_send(s) && !removable(s, name)
+}
+
+@derive(Copy, Show)
+priv enum PullAction { Start, Unsafe, Receive, Complete, Fail, Cancel, Delete }
+
+@derive(Copy, Eq, Hash)
+priv struct PullState {
+    phase: Phase = .Idle,
+    partial: bool = false,
+    installed: bool = false,
+    progress: bool = false,
+}
+
+@derive(Copy)
+priv struct PullModel {}
+
+impl verify.Named<PullAction> for PullModel {
+    fn action_name(_m: Self, a: PullAction) -> str { "$a" }
+}
+
+impl verify.Model<PullState, PullAction> for PullModel {
+    fn init(_m: Self, mut out: Vec<PullState>) { out.push(PullState {}) }
+
+    fn actions(_m: Self, _s: PullState, mut out: Vec<PullAction>) {
+        out.append_copy([.Start, .Unsafe, .Receive, .Complete, .Fail, .Cancel, .Delete])
+    }
+
+    fn step(_m: Self, s: PullState, a: PullAction) -> Option<PullState> {
+        let next = match a {
+            .Start if !s.partial && !s.installed => PullState { phase: .Downloading, partial: true }
+            .Receive if s.partial => PullState { progress: true, ..s }
+            .Complete if s.partial => PullState { phase: .Installed, installed: true }
+            .Fail if s.partial => PullState { phase: .Failed }
+            .Cancel if s.partial => PullState { phase: .Cancelled }
+            .Delete if s.installed => PullState {}
+            _ => s
+        }
+        .Some(next)
+    }
+}
+
+priv struct PullRunner {
+    state: Console = Console {},
+    partial: bool = false,
+    leak: bool = false,
+    duplicate: bool = false,
+}
+
+// Each replay step has its own MemFs. Carry the observed staging entry
+// across steps, then inspect the actual directory after publication.
+priv fn pull_step(mut run: PullRunner, a: PullAction) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let item = test_item("GGUFok")
+    let path = "/m/tiny.gguf"
+    let part = "$path.part"
+    std.sys.Fs.make_dir_all("/m")?
+    if run.partial { std.sys.write_text(part, "GGUF")? }
+    if run.state.hub.files.contains(item.filename) { std.sys.write_text(path, "GGUFok")? }
+    match a {
+        .Start | .Unsafe => {
+            if a is .Unsafe { item.filename = "../tiny.gguf" }
+            if run.duplicate && a is .Start { run.state.hub.transfer = Download {} }
+            if start_download(mut run.state.hub, item) {
+                std.sys.write_text(part, "")?
+            }
+        }
+        .Receive if downloading(run.state.hub) => run.state.hub.transfer.received = 4
+        .Complete | .Fail | .Cancel if downloading(run.state.hub) => {
+            let result: DownloadResult = if a is .Cancel { .Cancelled }
+                else if a is .Fail { .Failed("interrupted") }
+                else { std.sys.write_text(part, "GGUFok")?; .Verified }
+            let outcome = publish_part(part, path, item.bytes, move result)
+            if run.leak && a is .Cancel { std.sys.write_text(part, "GGUF")? }
+            accept_hub(mut run.state, HubUpdate { files: managed_files("/m"), result: .Finished(move outcome) })
+        }
+        .Delete if removable(run.state, item.filename) => {
+            run.state.hub.removing = item.filename.clone()
+            let ok = delete_model("/m", item.filename)
+            accept_hub(mut run.state, HubUpdate { files: managed_files("/m"), result: .Removed(ok) })
+        }
+        _ => ()
+    }
+    run.partial = std.sys.Fs.exists(part)?
+    run.state.hub.files = managed_files("/m")
+}
+
+impl verify.Sut<PullState, PullAction> for PullRunner {
+    fn reset(mut run: Self) {
+        run.state = Console {}
+        run.partial = false
+    }
+
+    fn apply(mut run: Self, a: PullAction) fails { verify.Refused } {
+        provide { std.sys.MemFs } { pull_step(mut run, a) catch { _ => fail verify.Refused {} } }
+    }
+
+    fn observe(run: Self) -> PullState {
+        let hub = run.state.hub
+        PullState { phase: hub.transfer.phase, installed: !hub.files.is_empty(), partial: run.partial,
+            progress: downloading(hub) && hub.transfer.received > 0 }
+    }
+}
+
+test "catalog transitions serialize downloads and discard failed or cancelled staging files" {
+    let spec = verify.spec<PullModel, PullState, PullAction>(PullModel {})
+    let space = spec.explore(.{ deadlock: true })
+    let runner = PullRunner {}
+    spec.conform(space, mut runner, .{})
+    assert space.states_len() == 6 && space.generated_edges() == 42
+    let leaked = PullRunner { leak: true }
+    verify.breaks("partial after cancel", spec.try_conform(space, mut leaked, .{}),
+        op: .Some("PullAction.Cancel"), kind: .Some(.ConformDrift)).assert_caught()
+    let duplicate = PullRunner { duplicate: true }
+    verify.breaks("duplicate resets progress", spec.try_conform(space, mut duplicate, .{}),
+        op: .Some("PullAction.Start"), kind: .Some(.ConformDrift)).assert_caught()
+}
+
+test "desktop catalog toggle, progress, cancel and installed model controls fit narrow and wide rails" {
+    for width in [400.0f32, 1280.0f32] {
+        let s = Console { compact_rail: true, window_width: width }
+        let scene = ui.Scene.new<Msg>(width, 820.0)
+        let shell = ui.FakeShell {}
+        let rail = ui.key("studio").child("rail")
+        let entry = rail.child("catalog").child(MODELS[0].filename)
+        let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+        scene.input_with(mut s, .Activate { id: rail.child("caption").child("toggle") }, draw, event_for_test)
+        assert s.hub.open
+        let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+        scene.input_with(mut s, .Activate { id: entry.child("actions").child("get") }, draw, event_for_test)
+        assert downloading(s.hub) && s.hub.job is .Some(.Install(_))
+        let io = transport()
+        defer release_transport(move io)
+        s.hub.job = .None
+        io.received.store(MODELS[0].bytes / 2, .Release)
+        assert pump(mut s, io, 1) && percent(MODELS[0], s.hub.transfer.received) == 50
+        let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+        let bar = entry.child("progress")
+        let .Some(bytes) = scene.rect_of(bar.child("bytes")) else { assert false; return }
+        let .Some(cancel) = scene.rect_of(bar.child("cancel")) else { assert false; return }
+        assert bytes.x + bytes.w <= cancel.x && cancel.x + cancel.w <= width
+        scene.input_with(mut s, .Activate { id: bar.child("cancel") }, draw, event_for_test)
+        assert s.hub.transfer.cancelling
+        accept_hub(mut s, HubUpdate { files: [], result: .Finished(.Cancelled) })
+        assert !downloading(s.hub)
+        s.hub.files = [MODELS[0].filename.clone()]
+        scene.invalidate()
+        let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+        let local = entry.child("installed")
+        assert scene.rect_of(local.child("delete")).is_some()
+        scene.input_with(mut s, .Activate { id: local.child("delete") }, draw, event_for_test)
+        assert s.hub.confirm == MODELS[0].filename
+        let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+        assert scene.rect_of(local.child("confirm")).is_some()
+        scene.input_with(mut s, .Activate { id: local.child("keep") }, draw, event_for_test)
+        assert s.hub.confirm.is_empty() && s.hub.job.is_none()
+    }
+}
+
+test "the manager rejects links and rechecks size and destination before rename" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/m")?
+        std.sys.write_text("/other.gguf", "safe")?
+        std.sys.Fs.symlink("/other.gguf", "/m/link.gguf")?
+        assert !delete_model("/m", "link.gguf") && managed_files("/m").is_empty()
+        let path = "/m/model.gguf"
+        let part = "$path.part"
+        std.sys.write_text(part, "GGUF")?
+        assert publish_part(part, path, 6, .Verified) is .Failed(_)
+        assert !std.sys.Fs.exists(part)? && !std.sys.Fs.exists(path)?
+        std.sys.write_text(path, "original")?
+        std.sys.write_text(part, "GGUFok")?
+        assert publish_part(part, path, 6, .Verified) is .Failed(_)
+        assert !std.sys.Fs.exists(part)? && std.sys.Fs.read_text(path)? == "original"
+        assert std.sys.Fs.read_text("/other.gguf")? == "safe"
+    }
+}

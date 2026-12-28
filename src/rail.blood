@@ -127,6 +127,166 @@ priv fn model_row(s: Console, mut v: ui.View<Msg>, card: DiskModelCard) {
     }
 }
 
+priv fn fit_title(mut v: ui.View<Msg>, text: str, font: ui.Font, width: f32) -> str {
+    if v.measure_text(text, font) <= width { return text.clone() }
+    let end = text.len()
+    let available = width - v.measure_text("…", font)
+    while end > 0 {
+        end = ui.doc.boundary(text, end - 1, .Before)
+        if v.measure_text(text[..end], font) <= available { break }
+    }
+    "${text[..end].trim_view()}…"
+}
+
+priv fn session_row(s: Console, mut v: ui.View<Msg>, row: SessionRow, width: f32, height: f32) {
+    let active = s.history.active == row.id
+    let pending = s.history.opening == row.id || s.history.removing == row.id
+    let font = ui.Font.aligned(if s.touch { 14.0 } else { 12.5 },
+        if has_arabic(row.title) { ui.FACE_USER } else { ui.FACE_REGULAR },
+        if rtl(row.title) { .Right } else { .Left })
+    let style = v.style(ui.Style { font, pad: ui.Insets.xy(8.0, 4.0), radius: 3.0,
+        bg: .Some(color(if active { CARD } else { RAIL })), hover_bg: .Some(color(HOVER)),
+        pressed_bg: .Some(color(PRESSED)), color: .Some(color(if active { HEAD } else { SECONDARY })) })
+    let title = fit_title(mut v, row.title, font, width - (if s.touch { 84.0 } else { 68.0 }))
+    v.row(row.id, ui.Box { h: .Fixed { pt: height }, gap: 4.0, align: .Center }) { mut v =>
+        v.button_box("open", title, .Fill, .Fill, style, .OpenSession(row.id.clone()))
+        v.describe(0, "${row.title} · ${row.turn_count} turns · ${row.model}")
+        if pending { activity(mut v) }
+        else if !s.busy && s.history.opening.is_empty() && s.history.removing.is_empty() {
+            link(mut v, "delete", "×", .DeleteSession(row.id.clone()), s.touch)
+            v.describe(0, "Delete chat · ${row.title}")
+        }
+    }
+}
+
+priv fn session_list(s: Console, mut v: ui.View<Msg>, single: bool) {
+    if s.history.rows.is_empty() && s.history.error.is_empty() { return }
+    let width: f32 = if single { v.width() - s.safe.left - s.safe.right } else { 259.0 }
+    let height: f32 = if s.touch { 48.0 } else { 34.0 }
+    let available = v.height() - s.safe.top - s.safe.bottom
+    let max_height = std.num.max(height, (available - 300.0) * 0.47)
+    let list_h = std.num.min(max_height, s.history.rows.len().to_f32() * height)
+    v.row("sessions-caption", ui.Box { align: .Center, pad: ui.Insets.xy(16.0, 10.0) }) { mut v =>
+        kicker(mut v, "title", "SESSIONS")
+        v.space()
+        mono(mut v, "count", "${s.history.rows.len()}", 11.5, MUTED)
+    }
+    if !s.history.error.is_empty() {
+        label(mut v, "history-error", s.history.error, 12.0, ui.FACE_REGULAR, WARM)
+    }
+    v.scroll("sessions", ui.Box { h: .Fixed { pt: list_h }, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        for row in s.history.rows { session_row(s, mut v, row, width, height) }
+    }
+    v.spacer("after-sessions", .Hug, .Fixed { pt: 10.0 })
+    rule(mut v, "sections", false, HAIRLINE, 1.0)
+}
+
+priv fn percent(item: CatalogItem, received: u64) -> u64 {
+    100 * std.num.min(received, item.bytes) / item.bytes
+}
+
+priv fn download_status(s: Console, mut v: ui.View<Msg>, item: CatalogItem) {
+    let n = s.hub.transfer.received
+    let pct = percent(item, n)
+    v.row("progress", ui.Box { align: .Center }) { mut v =>
+        let value = "$pct% · ${n / 1048576} MiB"
+        label(mut v, "bytes", if s.hub.transfer.cancelling { value } else { "Downloading $value" },
+            11.5, ui.FACE_MEDIUM, INK)
+        v.space()
+        if s.hub.transfer.cancelling { label(mut v, "waiting", "Cancelling…", 12.0, ui.FACE_REGULAR, SECONDARY) }
+        else { link(mut v, "cancel", "Cancel", .Catalog(.Cancel)) }
+    }
+    let track = surface(mut v, RULE, 1.0)
+    v.row("track", ui.Box { h: .Fixed { pt: 2.0 }, style: track }) { mut v =>
+        let fill = surface(mut v, TINT_INK, 1.0)
+        let w = if s.window_width < 700.0 { s.window_width - 32.0 } else { 227.0 }
+        v.rect("downloaded", ui.Box { w: .Fixed { pt: w * pct.to_f32() / 100.0 }, h: .Fill, style: fill })
+    }
+}
+
+priv fn installed_row(s: Console, mut v: ui.View<Msg>, name: str) {
+    v.row("installed", ui.Box { align: .Center, gap: 4.0 }) { mut v =>
+        if removable(s, name) && s.hub.confirm == name {
+            label(mut v, "ask", "Delete file?", 12.0, ui.FACE_MEDIUM, WARM)
+            v.space()
+            link(mut v, "keep", "Keep", .Catalog(.Keep))
+            action(mut v, "confirm", "Delete", .Catalog(.Remove(name.clone())))
+        } else {
+            label(mut v, "status", "Installed", 12.0, ui.FACE_MEDIUM, COOL)
+            v.space()
+            if s.hub.removing == name { activity(mut v) }
+            else if removable(s, name) {
+                link(mut v, "delete", "Delete", .Catalog(.Remove(name.clone())))
+                v.describe(0, "Delete $name")
+            }
+        }
+    }
+}
+
+priv fn catalog_row(s: Console, mut v: ui.View<Msg>, item: CatalogItem, index: u64) {
+    let same = s.hub.transfer.filename == item.filename
+    v.col(item.filename, ui.Box { gap: 6.0, pad: ui.Insets.xy(0.0, 10.0) }) { mut v =>
+        v.row("name", ui.Box { align: .Center }) { mut v =>
+            label(mut v, "title", item.label, 13.0, ui.FACE_MEDIUM, HEAD)
+            v.space()
+            mono(mut v, "size", item.size, 11.5, SECONDARY)
+        }
+        v.row("spec", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            badge(mut v, "quant", item.quant, CARD, SECONDARY, 10.5)
+            badge(mut v, "backend", item.backend, CARD, SECONDARY, 10.5)
+        }
+        if same && downloading(s.hub) { download_status(s, mut v, item) }
+        else if s.hub.files.contains(item.filename) { installed_row(s, mut v, item.filename) }
+        else {
+            v.row("actions", ui.Box { align: .Center, min_h: 28.0 }) { mut v =>
+                if downloading(s.hub) || !s.hub.removing.is_empty() {
+                    label(mut v, "unavailable", "Download", 12.0, ui.FACE_MEDIUM, MUTED)
+                    return
+                }
+                action(mut v, "get", if same && s.hub.transfer.phase == .Failed { "Retry" } else { "Download" },
+                    .Catalog(.Download(index)))
+                v.describe(0, "Download ${item.filename} from ${item.repo}")
+                if same && s.hub.transfer.phase == .Cancelled {
+                    v.space()
+                    label(mut v, "cancelled", "Cancelled", 12.0, ui.FACE_REGULAR, MUTED)
+                }
+            }
+        }
+    }
+    rule(mut v, "line-$index", false, HAIRLINE, 1.0)
+}
+
+priv fn catalog(s: Console, mut v: ui.View<Msg>) {
+    v.scroll("catalog", ui.Box { h: .Fill, pad: ui.Insets.xy(16.0, 4.0), gap: 4.0 }) { mut v =>
+        label(mut v, "source", "Snapdragon X / X2 · Hugging Face", 12.0, ui.FACE_REGULAR, MUTED)
+        if !s.hub.error.is_empty() {
+            let style = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(color(WARM)) })
+            v.text_box("error", s.hub.error, .Fill, .Hug, style)
+        }
+        for i in 0..MODELS.len() { catalog_row(s, mut v, MODELS[i], i) }
+        let first = true
+        for name in s.hub.files {
+            if (MODELS.any { item => item.filename == name }) { continue }
+            if first { kicker(mut v, "managed", "OTHER LOCAL FILES"); first = false }
+            v.col(name, ui.Box { gap: 4.0, pad: ui.Insets.xy(0.0, 8.0) }) { mut v =>
+                let style = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MONO), color: .Some(color(INK)) })
+                v.text_box("name", name, .Fill, .Hug, style)
+                installed_row(s, mut v, name)
+            }
+        }
+    }
+}
+
+priv fn model_list(s: Console, mut v: ui.View<Msg>) {
+    v.scroll("models", ui.Box { h: .Fill, gap: 4.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        if s.models.is_empty() {
+            label(mut v, "empty", if s.checking { "Discovering models…" } else { "No chat models found" }, 12.0, ui.FACE_REGULAR, MUTED)
+            link(mut v, "refresh", "Refresh", .Refresh, s.touch)
+        }
+        for card in s.models { model_row(s, mut v, card) }
+    }
+}
+
 priv fn sidebar(s: Console, mut v: ui.View<Msg>, single: bool) {
     let style = v.style(ui.Style { bg: .Some(color(RAIL)), fade_enter: true, transition: .Curve(motion.SWIFT.enter) })
     let width = if single { ui.Sizing.Fill } else { ui.Sizing.fixed(259.0) }
@@ -144,18 +304,19 @@ priv fn sidebar(s: Console, mut v: ui.View<Msg>, single: bool) {
             }), .Clear)
         }
         rule(mut v, "divider", false, HAIRLINE, 1.0)
-        v.row("caption", ui.Box { align: .Center, pad: ui.Insets.xy(16.0, 16.0) }) { mut v =>
-            kicker(mut v, "title", "CHAT MODELS")
+        if !s.hub.open { session_list(s, mut v, single) }
+        v.row("caption", ui.Box { align: .Center, gap: 8.0, pad: ui.Insets.xy(16.0, 10.0) }) { mut v =>
+            kicker(mut v, "title", if s.hub.open { "MODEL CATALOG" } else { "CHAT MODELS" })
             v.space()
-            mono(mut v, "count", "${s.models.len()}", 11.5, MUTED)
+            if s.mode == .Local && !s.touch {
+                let caption = if s.hub.open { "Back" } else if downloading(s.hub) {
+                    "↓ ${s.hub.transfer.received / 1048576} MiB"
+                } else if s.models.is_empty() { "Download models" } else { "Catalog" }
+                link(mut v, "toggle", caption, .Catalog(.Toggle))
+            } else { mono(mut v, "count", "${s.models.len()}", 11.5, MUTED) }
         }
-        v.scroll("models", ui.Box { h: .Fill, gap: 4.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
-            if s.models.is_empty() {
-                label(mut v, "empty", if s.checking { "Discovering models…" } else { "No chat models found" }, 12.0, ui.FACE_REGULAR, MUTED)
-                link(mut v, "refresh", "Refresh", .Refresh, s.touch)
-            }
-            for card in s.models { model_row(s, mut v, card) }
-        }
+        if s.hub.open { catalog(s, mut v) }
+        else { model_list(s, mut v) }
         rule(mut v, "footer-rule", false, HAIRLINE, 1.0)
         let strip = v.style(ui.Style {
             bg: .Some(color(RAIL)), hover_bg: .Some(color(HOVER)),
