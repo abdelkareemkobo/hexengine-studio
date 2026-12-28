@@ -69,7 +69,7 @@ Studio checks `HEXENGINE_MODELS_DIR` first. It then searches these directories i
 | Windows | `%LOCALAPPDATA%\hexengine\models`, `%USERPROFILE%\.local\share\hex\models`, `%USERPROFILE%\models` |
 | Linux | `$HOME/.local/share/hex/models`, `$HOME/hexagon/models`, `$HOME/models` |
 
-Within a directory, the first eligible filename in sorted order wins. Studio checks the first 64 KiB for dense Llama, Qwen2 or Qwen3 chat metadata. The current Core sends files over 5,600,000,000 bytes to one-shot GPU generation in auto mode, so Studio skips those for automatic serving. A compatible NPU setup is still required. The server's catalog controls later model switches.
+Within a directory, the first eligible filename in sorted order wins. Studio checks the first 64 KiB for dense Llama, Qwen2 or Qwen3 chat metadata. Core supports resident Adreno GPU serving (`--backend gpu`) and automatic NPU-to-GPU fallback (`--backend auto`) when CDSP is unavailable. The server's catalog controls later model switches.
 
 After a launch error or child exit, Studio can retry after 2, 4 and 8 seconds. It shows startup failures in the chat window and continues polling after the third retry. Closing Studio or switching servers stops only its own child, using SIGTERM on Linux or Ctrl+C in the child's private console on Windows.
 
@@ -134,6 +134,6 @@ The shared `pkg/ui` views use `ui.app.Runner` on desktop. The polling worker ask
 | Target | Status |
 | --- | --- |
 | Linux ARM64 | Native Wayland launch and Vulkan rendering verified with Blood 0.0.25. Live sensors verified on 24 December 2026. |
-| Windows ARM64 | PE32+ GUI executable cross-linked with ThinLTO and D3D12. Windows device testing and Store certification remain pending. |
+| Windows ARM64 | PE32+ GUI executable cross-linked with ThinLTO and D3D12. Verified live on Windows 11 Snapdragon X2 Elite with `hexnpu.exe` (`--backend auto` Adreno GPU serving). Microsoft Store certification remains pending. |
 | Windows x64 | LLVM IR generated. Native linking and execution remain unverified. |
 | Android ARM64 | Debug APK built, signed and verified with Blood 0.0.25. NativeActivity and `ui.android.Surface<Msg>` share the desktop views and HTTP/SSE workers. Always remote, with the server catalog and no local sensors. |
