@@ -229,6 +229,13 @@ priv fn monitor(polls: std.sync.Channel<PollTarget>, events: std.sync.Channel<Up
     poll_loop(polls, events, dirs, false) { _server, _offline, _models, _path => () }
 }
 
+// Windows loopback SYN retry exceeds the 500 ms probe connect timeout before
+// WSAECONNREFUSED arrives. Connect-phase timeouts mean an offline port, while
+// header or body timeouts still indicate a live busy server.
+priv fn unreachable(err: http.ClientError) -> bool {
+    err is .Request { kind: .Connect(_) | .Timeout { phase: .Connect }, .. }
+}
+
 priv fn poll_loop(polls: std.sync.Channel<PollTarget>, events: std.sync.Channel<Update>, dirs: Vec<str>,
     automatic: bool, after: (mut Server, bool, Vec<DiskModelCard>, str) -> ())
     needs { TelemetrySource, std.sys.Fs, http.Client } {
@@ -239,8 +246,8 @@ priv fn poll_loop(polls: std.sync.Channel<PollTarget>, events: std.sync.Channel<
         let health = try health_check(server.endpoint)
         let catalog = try list_models(server.endpoint)
         // HTTP errors, including a protected or busy server, are not evidence of a free port.
-        let offline = health is .Err(.Request { kind: .Connect(_), .. }) &&
-            catalog is .Err(.Request { kind: .Connect(_), .. })
+        let offline = (health is .Err(he) && unreachable(he)) &&
+            (catalog is .Err(ce) && unreachable(ce))
         let value = health.ok() ?? .None
         let cards = catalog.ok() ?? .None
         // Core's own default port differs from Studio's. A healthy unadvertised

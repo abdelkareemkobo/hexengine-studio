@@ -89,11 +89,12 @@ priv fn can_serve(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoErro
 }
 
 priv fn launch_model(dirs: Vec<str>, cards: Vec<DiskModelCard>) -> str needs { std.sys.Fs } {
+    let flavor: std.path.PathFlavor = if std.os.target() is .Windows { .Windows } else { .Posix }
     for dir in dirs {
         for card in cards {
             // Only sorted local directory entries can supply a launch operand.
             if card.owned_by != "disk" || !chat_model(card) { continue }
-            let path = std.path.join(dir, card.id)
+            let path = std.path.join_in(flavor, dir, card.id)
             if can_serve(path) ?? false { return path }
         }
     }

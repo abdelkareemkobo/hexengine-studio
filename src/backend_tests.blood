@@ -203,6 +203,27 @@ test "poller requires a binary and chat model, respects external discovery, and 
     }
 }
 
+test "connect-phase timeout triggers autostart while header timeout treats the server as busy" {
+    let calls = Calls {}
+    provide { std.sys.MemFs, PlatformMemory, std.sys.Clock.Fixed, BackendProcess.Fake(calls, .Poll),
+        http.Client.Stub(http.ClientStubConfig.empty()) } {
+        std.sys.Fs.make_dir_all("/bin")?
+        std.sys.write_text("/bin/core", "")?
+        std.sys.Fs.make_dir_all("/models")?
+        std.sys.Fs.write("/models/a.gguf", chat_fixture("llama"))?
+        http.ClientStubCtrl.on_error(.Get, .Url("$DEFAULT_ENDPOINT/health"), .Timeout { phase: .Header })
+        http.ClientStubCtrl.on_error(.Get, .Url("$DEFAULT_ENDPOINT/v1/models"), .Timeout { phase: .Header })
+        let busy = worker_polls()
+        assert !busy.connected && busy.startup.is_empty() && calls.starts.load(.Relaxed) == 0
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_error(.Get, .Url("$DEFAULT_ENDPOINT/health"), .Timeout { phase: .Connect })
+        http.ClientStubCtrl.on_error(.Get, .Url("$DEFAULT_ENDPOINT/v1/models"), .Timeout { phase: .Connect })
+        let offline = worker_polls()
+        assert !offline.connected && offline.startup.contains("Starting")
+        assert calls.starts.load(.Relaxed) == 1 && calls.stops.load(.Relaxed) == 1
+    }
+}
+
 test "external state blocks launch without directing a local client off loopback" {
     let calls = Calls {}
     provide { std.sys.MemFs, PlatformMemory, std.sys.Clock.Fixed, BackendProcess.Fake(calls, .Poll),
